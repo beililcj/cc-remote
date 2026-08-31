@@ -105,13 +105,21 @@ def test_exact_catalog_rows_restore_empty_preview_without_crossing_provider(
                 ),
             ],
         )
+    (home / "session_index.jsonl").write_text(
+        json.dumps({
+            "id": "empty-preview-child",
+            "thread_name": "Renamed child",
+            "updated_at": "2026-08-31T02:05:18Z",
+        }) + "\n",
+        encoding="utf-8",
+    )
 
     rows = codex_sessions.codex_exact_catalog_rows(
         ["empty-preview-child", "other-provider"], codex_home=home)
 
     assert rows == [{
         "session_id": "empty-preview-child",
-        "summary": None,
+        "summary": "Renamed child",
         "first_prompt": None,
         "cwd": "/repo/stack",
         "last_modified": "21",
@@ -205,6 +213,99 @@ def test_local_catalog_lists_active_and_archived_without_rpc(tmp_path):
     assert [row["session_id"] for row in rows] == ["active", "archived"]
     assert rows[0]["summary"] == "Active"
     assert rows[1]["tag"] == "archived"
+
+
+def test_local_catalog_uses_latest_session_index_title(tmp_path):
+    home = tmp_path / ".codex"
+    home.mkdir()
+    with sqlite3.connect(home / "state_5.sqlite") as db:
+        db.execute(
+            """CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                cwd TEXT,
+                name TEXT,
+                first_user_message TEXT,
+                title TEXT,
+                updated_at INTEGER,
+                archived INTEGER,
+                source TEXT
+            )"""
+        )
+        db.execute(
+            "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "microduck", "/repo/lunzu", None,
+                "搜一下microduck开源项目", "搜一下microduck开源项目",
+                20, 0, "vscode",
+            ),
+        )
+    entries = [
+        {
+            "id": "microduck",
+            "thread_name": "最初的自动标题",
+            "updated_at": "2026-08-31T02:05:13Z",
+        },
+        "not-json",
+        {
+            "id": [],
+            "thread_name": "invalid id",
+            "updated_at": "2026-08-31T02:05:17Z",
+        },
+        {
+            "id": "microduck",
+            "thread_name": "  microduck开源项目  ",
+            "updated_at": "2026-08-31T02:05:18Z",
+        },
+    ]
+    (home / "session_index.jsonl").write_text(
+        "\n".join(
+            value if isinstance(value, str) else json.dumps(value)
+            for value in entries
+        ),
+        encoding="utf-8",
+    )
+
+    rows = codex_sessions.list_codex_sessions_local(10, codex_home=home)
+
+    assert rows is not None and len(rows) == 1
+    assert rows[0]["summary"] == "microduck开源项目"
+    assert rows[0]["first_prompt"] == "搜一下microduck开源项目"
+
+
+def test_local_catalog_scopes_session_index_to_selected_codex_home(tmp_path):
+    homes = [tmp_path / "one", tmp_path / "two"]
+    for home, title in zip(homes, ("First profile", "Second profile")):
+        home.mkdir()
+        with sqlite3.connect(home / "state_5.sqlite") as db:
+            db.execute(
+                """CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    preview TEXT,
+                    updated_at INTEGER,
+                    archived INTEGER,
+                    source TEXT
+                )"""
+            )
+            db.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?)",
+                ("same-native-id", "prompt", 1, 0, "cli"),
+            )
+        (home / "session_index.jsonl").write_text(
+            json.dumps({
+                "id": "same-native-id",
+                "thread_name": title,
+                "updated_at": "2026-08-31T02:05:18Z",
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+    first = codex_sessions.list_codex_sessions_local(
+        10, codex_home=homes[0])
+    second = codex_sessions.list_codex_sessions_local(
+        10, codex_home=homes[1])
+
+    assert first is not None and first[0]["summary"] == "First profile"
+    assert second is not None and second[0]["summary"] == "Second profile"
 
 
 def test_local_catalog_orders_by_newest_available_timestamp(tmp_path):

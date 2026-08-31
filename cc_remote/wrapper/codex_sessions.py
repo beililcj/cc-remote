@@ -1,8 +1,9 @@
 """Codex session metadata and rollout helpers.
 
-The app-server state DB is authoritative for sidebar metadata such as names and
-archive state. Rollout files remain the source for history, cwd fallback, and
-per-turn settings.
+The app-server state DB is authoritative for sidebar membership and archive
+state. ``session_index.jsonl`` overlays the latest user-visible thread name,
+while rollout files remain the source for history, cwd fallback, and per-turn
+settings.
 """
 from __future__ import annotations
 
@@ -45,6 +46,7 @@ _LIST_MAX_PAGES = 20
 _INTERACTIVE_CATALOG_SOURCES = ("cli", "vscode")
 _THREAD_STATUSES = frozenset({"notLoaded", "idle", "systemError", "active"})
 _STATE_DB = re.compile(r"^state_(\d+)\.sqlite$")
+_SESSION_INDEX_FILE = "session_index.jsonl"
 CODEX_EXACT_CATALOG_MAX_IDS = 512
 _EXACT_CATALOG_COLUMNS = (
     "id",
@@ -294,6 +296,82 @@ def _state_db_path(
     return max(candidates, key=lambda item: item[0])[1]
 
 
+def _session_index_names(
+    session_ids: Iterable[str],
+    *,
+    codex_home: str | os.PathLike[str] | None = None,
+) -> dict[str, str]:
+    """Resolve the latest persisted Desktop title for selected thread ids.
+
+    Codex stores renames in an append-only JSONL sidecar. Append order, not the
+    embedded timestamp, decides which name wins. Match Codex's batch reader by
+    ignoring malformed/blank entries, trimming names, and allowing a valid
+    final line without a trailing newline. Reading remains bounded per record
+    so a corrupt sidecar cannot inflate a sidebar refresh without limit.
+    """
+    wanted = {
+        value
+        for value in session_ids
+        if isinstance(value, str) and _SAFE_SESSION_ID.fullmatch(value)
+    }
+    if not wanted:
+        return {}
+
+    path = os.path.join(_codex_home(codex_home), _SESSION_INDEX_FILE)
+    names: dict[str, str] = {}
+    try:
+        with open(path, "rb") as stream:
+            while True:
+                raw = stream.readline(MAX_META_RECORD_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > MAX_META_RECORD_BYTES:
+                    while raw and not raw.endswith(b"\n"):
+                        raw = stream.readline(MAX_META_RECORD_BYTES + 1)
+                    continue
+                if not raw.strip():
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                session_id = entry.get("id")
+                title = entry.get("thread_name")
+                updated_at = entry.get("updated_at")
+                if (
+                    not isinstance(session_id, str)
+                    or session_id not in wanted
+                    or not isinstance(title, str)
+                    or not isinstance(updated_at, str)
+                ):
+                    continue
+                title = title.strip()
+                if title:
+                    names[session_id] = title[:500]
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return {}
+    return names
+
+
+def _overlay_session_index_names(
+    rows: list[dict[str, Any]],
+    *,
+    codex_home: str | os.PathLike[str] | None = None,
+) -> None:
+    names = _session_index_names(
+        (row.get("session_id") for row in rows),
+        codex_home=codex_home,
+    )
+    for row in rows:
+        title = names.get(row.get("session_id"))
+        if title is not None:
+            row["summary"] = title
+
+
 def codex_session_presence(
     session_id: str,
     *,
@@ -404,6 +482,7 @@ def codex_exact_catalog_rows(
         for raw in records
         if (row := _state_record_to_catalog_row(dict(raw))) is not None
     ]
+    _overlay_session_index_names(rows, codex_home=codex_home)
     rows.sort(
         key=lambda item: _updated_sort_key(item.get("last_modified")),
         reverse=True,
@@ -419,11 +498,11 @@ def list_codex_sessions_local(
     """Read a bounded sidebar catalog without starting an app-server.
 
     Desktop ownership must not be broken by cc-remote's automatic sidebar
-    refresh. The state DB already contains the required presentation metadata,
-    so this path opens it strictly read-only. Match app-server ``thread/list``
-    defaults by including only interactive CLI and VS Code threads. ``None``
-    preserves uncertainty when the local schema cannot prove an account-scoped
-    and interactive-only result.
+    refresh. This path opens the state DB strictly read-only, then overlays the
+    latest title from Codex's append-only session index. Match app-server
+    ``thread/list`` defaults by including only interactive CLI and VS Code
+    threads. ``None`` preserves uncertainty when the local schema cannot prove
+    an account-scoped and interactive-only result.
     """
     per_state_limit = max(1, min(limit, _LIST_MAX_PER_ARCHIVE_STATE))
     db_path = _state_db_path(codex_home)
@@ -508,6 +587,7 @@ def list_codex_sessions_local(
         for raw in records
         if (row := _state_record_to_catalog_row(dict(raw))) is not None
     ]
+    _overlay_session_index_names(rows, codex_home=codex_home)
     rows.sort(
         key=lambda item: _updated_sort_key(item.get("last_modified")),
         reverse=True,
