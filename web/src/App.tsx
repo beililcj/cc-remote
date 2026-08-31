@@ -252,6 +252,12 @@ interface QueuedQueryEditorState extends QueuedQueryEditor {
 // ONLY on mobile; on desktop keep it open.
 const isMobile = () => window.matchMedia("(max-width: 979px)").matches;
 
+interface CodexSessionRestore {
+  sid: string;
+  requestId: string | null;
+  error: string | null;
+}
+
 /** Present one account's Codex catalog under the historical `codex` key used
  * by model pickers. The underlying cache remains profile-keyed, so a missing
  * secondary-account response never falls back to another account's models. */
@@ -277,6 +283,32 @@ export default function App() {
   const [space, setSpace] = useState<Space>(initialSpacesRef.current[initialEngineRef.current]);
   const [codexControlSurface, setCodexControlSurface] =
     useState<CodexControlSurfaceState | null>(null);
+  const codexControlSurfaceRef = useRef<CodexControlSurfaceState | null>(null);
+  const codexRemoteWritable = codexControlSurface?.active === "remote"
+    && codexControlSurface.state === "remote";
+  const [codexSessionRestore, setCodexSessionRestore] =
+    useState<CodexSessionRestore | null>(null);
+  const codexSessionRestoreRef = useRef<CodexSessionRestore | null>(null);
+  const updateCodexSessionRestore = useCallback((value: CodexSessionRestore | null) => {
+    codexSessionRestoreRef.current = value;
+    setCodexSessionRestore(value);
+  }, []);
+  const resetCodexControlSurface = useCallback(() => {
+    codexControlSurfaceRef.current = null;
+    setCodexControlSurface(null);
+    updateCodexSessionRestore(null);
+  }, [updateCodexSessionRestore]);
+  const trackCodexSessionRestore = useCallback((
+    sid: string, targetEngine: Engine, targetSpace: Space, requestId: string | null,
+  ) => {
+    if (targetEngine !== "codex" || targetSpace !== "code"
+        || codexControlSurfaceRef.current?.state !== "remote"
+        || codexControlSurfaceRef.current.active !== "remote") return;
+    updateCodexSessionRestore({
+      sid, requestId,
+      error: requestId ? null : "会话恢复请求未发送，请重新选择会话重试。",
+    });
+  }, [updateCodexSessionRestore]);
   const spacesByEngineRef = useRef<Record<Engine, Space>>(initialSpacesRef.current);
   const [authed, setAuthed] = useState(false);
   const [authReady, setAuthReady] = useState(false);
@@ -635,7 +667,7 @@ export default function App() {
     if (previous === machineId) return;
     previousMachineRef.current = machineId;
     localStorage.setItem(MACHINE_KEY, machineId);
-    setCodexControlSurface(null);
+    resetCodexControlSurface();
     pendingCreateRef.current = null;
     createRequestsRef.current.clear();
     pendingSessionMigrationRef.current = null;
@@ -702,7 +734,7 @@ export default function App() {
     }
     void import("./cache").then((module) => module.clearCache());
     void historyPageCacheRef.current.clear();
-  }, [clearForkFocusLease, clearHistoryDetailRequests, machineId]);
+  }, [clearForkFocusLease, clearHistoryDetailRequests, machineId, resetCodexControlSurface]);
 
   // The focused session's runtime (turns/state/model/perm/queue/...). Falls back
   // to an empty runtime before any session is focused.
@@ -1547,12 +1579,13 @@ export default function App() {
     dispatch({ type: "focus_session", sid: id });
     wsRef.current?.setFocusedSid(id, selectedEngine, selectedSpace);
     requestHistory(id, undefined, HISTORY_INITIAL_PAGE);
-    wsRef.current?.sendSwitchSession(id, selectedEngine, selectedSpace);
+    const switchRequestId = wsRef.current?.sendSwitchSession(id, selectedEngine, selectedSpace) ?? null;
+    trackCodexSessionRestore(id, selectedEngine, selectedSpace, switchRequestId);
     if (selectedSpace === "work") {
       wsRef.current?.sendGetWorkArtifacts(selectedEngine, id);
     }
     if (isMobile()) setSidebarOpen(false);
-  }, [clearForkFocusLease, requestHistory]);
+  }, [clearForkFocusLease, requestHistory, trackCodexSessionRestore]);
 
   useEffect(() => {
     const target = pendingNotificationTarget;
@@ -1726,8 +1759,42 @@ export default function App() {
         onEvent: (msg, ownership) => {
           if (!acceptsLifecycle()) return;
           if (msg.type === "codex_control_surface_state") {
+            const previous = codexControlSurfaceRef.current;
+            if (previous && msg.revision < previous.revision) return;
+            codexControlSurfaceRef.current = msg;
             setCodexControlSurface(msg);
+            if (msg.active !== "remote" || msg.state !== "remote") {
+              updateCodexSessionRestore(null);
+            } else if (previous?.active !== "remote" || previous.state !== "remote") {
+              // Each browser restores its own focus after the machine-wide
+              // handoff. Global ownership alone does not resume a cold thread.
+              const current = stateRef.current;
+              if (engineRef.current === "codex" && spaceRef.current === "code") {
+                const sid = current.newChat ? null : current.focusedSid;
+                const selected = current.sessions.find((session) => session.session_id === sid);
+                const profileId = current.newChat?.codexProfileId
+                  ?? selected?.codex_profile_id
+                  ?? current.defaultCodexProfileId;
+                ws.sendGetModels("codex", current.newChat?.cwd, profileId, "code");
+                if (current.newChat?.cwd) {
+                  ws.sendGetPermissionProfiles(current.newChat.cwd, profileId);
+                }
+                if (sid) {
+                  requestHistory(sid, undefined, HISTORY_INITIAL_PAGE);
+                  const switchRequestId = ws.sendSwitchSession(sid, "codex", "code");
+                  trackCodexSessionRestore(sid, "codex", "code", switchRequestId);
+                }
+              }
+            }
             return;
+          }
+          const restoring = codexSessionRestoreRef.current;
+          if (msg.type === "error" && msg.request_id
+              && msg.request_id === restoring?.requestId) {
+            updateCodexSessionRestore({
+              ...restoring,
+              error: `${presentCommandProblem(msg)} 请重新选择会话重试。`,
+            });
           }
           if (msg.type === "history_invalidated") {
             const session = stateRef.current.sessions.find(
@@ -2512,7 +2579,8 @@ export default function App() {
             ws.sendListSessions(targetEngine, "code");
             requestHistory(
               msg.session_id, undefined, HISTORY_INITIAL_PAGE);
-            ws.sendSwitchSession(msg.session_id, targetEngine, "code");
+            const switchRequestId = ws.sendSwitchSession(msg.session_id, targetEngine, "code");
+            trackCodexSessionRestore(msg.session_id, targetEngine, "code", switchRequestId);
             if (isMobile()) setSidebarOpen(false);
             return;
           }
@@ -2918,6 +2986,7 @@ export default function App() {
           if (!acceptsLifecycle()) return;
           dispatch({ type: "conn", connState: s, detail });
           if (s !== "connected") {
+            resetCodexControlSurface();
             skillCatalogRequestsRef.current?.resetReads();
             // The fork result is authoritative only for this live connection.
             // A reconnect will obtain a fresh native SessionList, so do not
@@ -3000,7 +3069,7 @@ export default function App() {
           setWorkArtifactsOpen(false);
           setWorkArtifactsBySid({});
           setCompletionReceipts({});
-          setCodexControlSurface(null);
+          resetCodexControlSurface();
           dispatch({ type: "reset" });
           setAuthed(false);
           void (async () => {
@@ -3013,12 +3082,23 @@ export default function App() {
           if (!acceptsLifecycle()) return;
           dispatch({ type: "command_error", detail });
         },
+        onCommandAck: (requestId) => {
+          if (!acceptsLifecycle()) return;
+          const restoring = codexSessionRestoreRef.current;
+          // ACK follows the complete switch response, including model, effort,
+          // permission and tier. A rejected command is ACKed too, so retain its
+          // error instead of reopening the composer on a failed resume.
+          if (restoring?.requestId === requestId && !restoring.error) {
+            updateCodexSessionRestore(null);
+          }
+        },
         onOutboxChanged: (protectedSids) => {
           if (!acceptsLifecycle()) return;
           dispatch({ type: "prune_runtimes", protectedSids });
         },
         onWrapperGenerationChanged: () => {
           if (!acceptsLifecycle()) return;
+          resetCodexControlSurface();
           clearHistoryDetailRequests();
           inlineImageAssetsRef.current.clear();
           historyImageAssetsRef.current.clear();
@@ -3080,9 +3160,12 @@ export default function App() {
     persistGoalUiPreferences,
     requestHistory,
     requestSkillCatalog,
+    resetCodexControlSurface,
     setBtwOpeningFor,
     settleCancelledHistoryBrowse,
     startForkFocusLease,
+    trackCodexSessionRestore,
+    updateCodexSessionRestore,
   ]);
 
   // Land on the preferred/recent session only after an accepted list for the
@@ -3119,7 +3202,8 @@ export default function App() {
       wsRef.current.setFocusedSid(latest.session_id, latestEngine, spaceRef.current);
       requestHistory(
         latest.session_id, undefined, HISTORY_INITIAL_PAGE);
-      wsRef.current.sendSwitchSession(latest.session_id, latestEngine, spaceRef.current);
+      const switchRequestId = wsRef.current.sendSwitchSession(latest.session_id, latestEngine, spaceRef.current);
+      trackCodexSessionRestore(latest.session_id, latestEngine, spaceRef.current, switchRequestId);
     }
   }, [
     machineId,
@@ -3127,6 +3211,7 @@ export default function App() {
     state.sessions,
     state.focusedSid,
     requestHistory,
+    trackCodexSessionRestore,
   ]);
 
   // Direct sidebar selection and newly-created sessions both update the
@@ -4435,7 +4520,7 @@ export default function App() {
       setForkWorktreeError(null);
       setBtwOpeningByParentSid({});
       setCompletionReceipts({});
-      setCodexControlSurface(null);
+      resetCodexControlSurface();
       dispatch({ type: "reset" });
       setAuthed(false);
     } catch {
@@ -4473,11 +4558,13 @@ export default function App() {
   ) ?? rt.state;
   const visibleCodexCode = space === "code"
     && (state.newChat ? engine === "codex" : focusedEngine === "codex");
-  const codexRemoteWritable = codexControlSurface?.active === "remote"
-    && codexControlSurface.state !== "releasing"
-    && codexControlSurface.state !== "acquiring";
-  const codexCodeSurfaceLocked = visibleCodexCode && !codexRemoteWritable;
-  const codexCodeSurfaceLockMessage = !codexControlSurface
+  const focusedCodexRestore = !state.newChat && codexSessionRestore?.sid === focusedSid
+    ? codexSessionRestore : null;
+  const codexCodeSurfaceLocked = visibleCodexCode
+    && (!codexRemoteWritable || !!focusedCodexRestore);
+  const codexCodeSurfaceLockMessage = codexRemoteWritable && focusedCodexRestore
+    ? focusedCodexRestore.error ?? "正在恢复当前 Codex 会话…"
+    : !codexControlSurface
     ? "正在同步 Codex Code 控制位置…"
     : codexControlSurface.reason
       ?? (codexControlSurface.state === "acquiring"

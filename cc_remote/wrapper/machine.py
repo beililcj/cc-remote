@@ -54,7 +54,7 @@ import tempfile
 import time
 import unicodedata
 from collections import OrderedDict
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -7493,6 +7493,15 @@ class WrapperMachine:
         )
         ctx.queued_query_drain_task = task
 
+    @asynccontextmanager
+    async def _query_admission(self, ctx: SessionContext):
+        """Use the same global-before-session order as migration and deletion."""
+        async with AsyncExitStack() as stack:
+            if ctx.engine == "codex" and ctx.space == "code":
+                await stack.enter_async_context(self._codex_control_surface_lock)
+            await stack.enter_async_context(ctx.query_lock)
+            yield
+
     async def _drain_query_queue(self, ctx: SessionContext) -> None:
         """Start wrapper-owned queries in order without any browser callback."""
         current_task = asyncio.current_task()
@@ -7539,7 +7548,9 @@ class WrapperMachine:
                     # claim the same idle boundary first.  The item deliberately
                     # remains queued until every synchronous rejection path has
                     # passed, so a daemon/ownership failure cannot drop work.
-                    async with ctx.query_lock:
+                    async with self._query_admission(ctx):
+                        if not self._is_resident_context(ctx):
+                            return
                         active_now = any(
                             task is not None and not task.done()
                             for task in (
@@ -12902,7 +12913,12 @@ class WrapperMachine:
                         return error
                     return await self._enqueue_deferred_query(ctx, cmd)
             return await self._enqueue_deferred_query(ctx, cmd)
-        async with ctx.query_lock:
+        if ctx.engine == "codex" and ctx.space == "code" and ctx.state != "idle":
+            # Busy rejection has no app-server side effects. Do it before
+            # admission so a background review/launch holding the global lock
+            # cannot make a second send wait for that turn to finish.
+            return await self._handle_immediate_query(ctx, cmd)
+        async with self._query_admission(ctx):
             if not self._is_resident_context(ctx):
                 return await self._missing_session_error(cmd, "发送消息")
             return await self._handle_immediate_query(ctx, cmd)
@@ -20430,6 +20446,7 @@ class WrapperMachine:
             error = Error(
                 code=ERR_AUTH,
                 message="会话不属于当前 Work/Code 空间",
+                request_id=getattr(cmd, "cmd_id", None),
                 sid=sid,
                 to=getattr(cmd, "client_id", None),
             )
@@ -20510,6 +20527,8 @@ class WrapperMachine:
                 error = Error(
                     code=ERR_CC_CRASH,
                     message=f"{engine_name} 会话暂时无法打开，请稍后重试。",
+                    request_id=getattr(cmd, "cmd_id", None),
+                    to=getattr(cmd, "client_id", None),
                 )
                 await self._emit_to_sid(sid, error)
                 return error
@@ -20521,6 +20540,20 @@ class WrapperMachine:
         # client would show an empty/wrong view).
         snap = None
         if newly_spawned:
+            if ctx.engine == "codex" and ctx.space == "code":
+                # Desktop handoff discards the old context, so a cold resume
+                # restarts this sid's sequence within the same wrapper lifetime.
+                # Snapshot alone cannot reset the browser's old watermark: it
+                # would silently discard the new model/state/turn frames. Reset
+                # the live stream; GetHistory still owns paged conversation data.
+                async with ctx.emit_lock:
+                    await self._emit_locked(ctx, ReplayStart(
+                        from_seq=0, to_seq=0, truncated=False, rebuild=True,
+                        generation=self.instance_id,
+                    ))
+                    await self._emit_locked(ctx, ReplayEnd(
+                        to_seq=0, truncated=False,
+                    ))
             # Build the client's runtime for a freshly-resumed session with a
             # lightweight Snapshot (state/cwd/id); its HISTORY arrives via the
             # client's GetHistory request — no full buffer replay (that was a flood).

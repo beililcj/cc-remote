@@ -65,6 +65,7 @@ export interface WsCallbacks {
   onConnState: (s: ConnState, detail?: string) => void;
   onAuthFail?: () => void;
   onCommandError?: (detail: string) => void;
+  onCommandAck?: (commandId: string) => void;
   onWrapperGenerationChanged?: () => void;
   onOutboxChanged?: (protectedSessionIds: string[]) => void;
 }
@@ -1186,7 +1187,7 @@ export class RelayWs {
     }
   }
 
-  sendSwitchSession(sessionId: string, engine?: "claude" | "codex", space: Space = "code"): void {
+  sendSwitchSession(sessionId: string, engine?: "claude" | "codex", space: Space = "code"): string | null {
     const targetEngine = engine ?? this.activeEngine;
     if (engine) this.engineBySession[sessionId] = engine;
     this.spaceBySession[sessionId] = space;
@@ -1201,9 +1202,11 @@ export class RelayWs {
     const obj: Record<string, unknown> = { v: PROTOCOL_VERSION, type: "switch_session", session_id: sessionId, ts: nowTs() };
     if (engine && engine !== "claude") obj.engine = engine;
     if (space !== "code") obj.space = space;
-    if (this.send(obj)) {
+    const requestId = this.sendTracked(obj);
+    if (requestId) {
       this.queueOwnership(this.pendingSwitchOwnership, sessionId, ownership);
     }
+    return requestId;
   }
 
   sendNewSession(cwd?: string | null, engine?: "claude" | "codex",
@@ -1588,6 +1591,7 @@ export class RelayWs {
             msg.cmd_id, socketGeneration);
           if (this.outbox.ack(msg.client_id, msg.cmd_id)) {
             this.cb.onOutboxChanged?.(this.pendingSessionIds());
+            this.cb.onCommandAck?.(msg.cmd_id);
           }
           return;
         }

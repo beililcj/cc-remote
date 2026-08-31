@@ -139,6 +139,8 @@ Code 会话按两家 CLI 的真实控制面协同，不替换官方命令：
   Desktop 前会确认所有 Remote 任务已结束、释放全部 Codex Code 连接并停止共享
   daemon；切回 Web 前必须完全退出 Codex Desktop。Desktop 接管时网页仍可读取本地
   会话列表和 rollout 历史，但新建、发送、重命名、归档、删除、派生和控制项保持只读。
+  切回 Web 后，每个网页会自动恢复自己当前选中的会话、刷新模型与权限等信息，恢复
+  完成后才开放输入。恢复失败会保持只读并提示重新选择会话重试；无需新建或复制会话。
   该开关不会出现在 Claude 或 Work 界面，也不改变它们的运行状态。
 - **同时使用多个 Codex 账号：**可通过 `CC_REMOTE_CODEX_PROFILES_JSON` 或
   `CC_REMOTE_CODEX_PROFILES_FILE` 注册最多 32 个完整、互相隔离的 `CODEX_HOME`。

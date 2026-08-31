@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import cc_remote.wrapper.machine as machine_module
 import pytest
 from cc_remote.protocol import (
+    Error,
     ArtifactInvalidated,
     DirList,
     ERR_AUTH,
@@ -15,6 +17,7 @@ from cc_remote.protocol import (
     ERR_INVALID_CWD,
     MigrateSession,
     PROTOCOL_VERSION,
+    Query,
     SessionMigrated,
     deserialize,
     is_downstream,
@@ -965,5 +968,108 @@ def test_migration_rejects_relative_or_missing_directory(
         assert relative.code == ERR_INVALID_CWD
         assert missing.code == ERR_INVALID_CWD
         assert handle.calls == []
+
+    asyncio.run(run())
+
+
+def test_migration_and_background_queue_use_one_lock_order(monkeypatch, tmp_path):
+    async def run():
+        old_cwd = tmp_path / "old"
+        new_cwd = tmp_path / "new"
+        old_cwd.mkdir()
+        new_cwd.mkdir()
+        machine, _transport = _mk_machine()
+        ctx = _install_idle_codex(machine, old_cwd, _FakeCodexHandle())
+        _stub_migration_dependencies(monkeypatch, machine)
+        entered_migration = asyncio.Event()
+        continue_migration = asyncio.Event()
+        sent = []
+
+        async def gated_thread(func, *args, **kwargs):
+            if func is os.path.isdir and args == (str(new_cwd),):
+                entered_migration.set()
+                await continue_migration.wait()
+            return func(*args, **kwargs)
+
+        async def send_stub(target, command):
+            sent.append((target.cwd, command.prompt))
+
+        monkeypatch.setattr(machine_module.asyncio, "to_thread", gated_thread)
+        monkeypatch.setattr(machine, "_handle_immediate_query_unlocked", send_stub)
+        queued = Query(
+            sid=ctx.key, prompt="queued after migration", msg_id="queued-1",
+            delivery="queue", cmd_id="queue-command", client_id="client-1",
+        )
+        ctx.queued_queries.append(queued)
+        ctx.queued_query_bytes = machine._queued_query_size(queued)
+        machine._queued_query_count = 1
+        machine._queued_query_bytes = ctx.queued_query_bytes
+
+        migration = asyncio.create_task(machine._handle_migrate_session(
+            _command(str(new_cwd))))
+        drain = None
+        try:
+            await asyncio.wait_for(entered_migration.wait(), timeout=2)
+            machine._schedule_query_queue_drain(ctx)
+            drain = ctx.queued_query_drain_task
+            # Let the real background sender attempt admission while migration
+            # holds the global lock. It must not hold the session lock meanwhile.
+            await asyncio.sleep(0)
+            continue_migration.set()
+            result, _ = await asyncio.wait_for(
+                asyncio.gather(migration, drain), timeout=2)
+            assert isinstance(result, SessionMigrated)
+            assert sent == [(str(new_cwd), queued.prompt)]
+            assert ctx.queued_queries == []
+            assert machine._queued_query_count == 0
+            assert machine._queued_query_bytes == 0
+        finally:
+            tasks = [task for task in (migration, drain) if task is not None]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine,space", [("claude", "code"), ("codex", "work")])
+def test_codex_code_admission_does_not_lock_other_surfaces(monkeypatch, engine, space):
+    async def run():
+        machine, _transport = _mk_machine()
+        ctx = _mk_ctx("independent", "independent")
+        ctx.engine = engine
+        ctx.space = space
+        machine.sessions[ctx.key] = ctx
+
+        async def send_stub(_ctx, _command):
+            return "accepted"
+
+        monkeypatch.setattr(machine, "_handle_immediate_query_unlocked", send_stub)
+        async with machine._codex_control_surface_lock:
+            result = await asyncio.wait_for(machine._handle_query(Query(
+                sid=ctx.key, prompt="stub", msg_id="independent-query",
+            )), timeout=2)
+        assert result == "accepted"
+
+    asyncio.run(run())
+
+
+def test_running_codex_query_rejects_without_waiting_for_admission():
+    async def run():
+        machine, _transport = _mk_machine()
+        ctx = _mk_ctx("already-running", "already-running")
+        ctx.engine = "codex"
+        ctx.space = "code"
+        ctx.state = "running"
+        machine.sessions[ctx.key] = ctx
+
+        async with machine._codex_control_surface_lock, ctx.query_lock:
+            result = await asyncio.wait_for(machine._handle_query(Query(
+                sid=ctx.key, prompt="must be busy", msg_id="busy-query",
+            )), timeout=2)
+        assert isinstance(result, Error)
+        assert result.code == "busy"
+        assert ctx.state == "running"
 
     asyncio.run(run())

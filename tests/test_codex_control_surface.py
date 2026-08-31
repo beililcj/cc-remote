@@ -5,7 +5,10 @@ import asyncio
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from cc_remote.protocol import (
+    CommandAck,
     CodexControlSurfaceState,
     EngineCapabilities,
     Error,
@@ -14,6 +17,7 @@ from cc_remote.protocol import (
     Query,
     SessionList,
     SetCodexControlSurface,
+    SwitchSession,
     deserialize,
     is_downstream,
     is_reliable_command,
@@ -361,6 +365,137 @@ def test_desktop_mode_switch_session_is_history_only(monkeypatch):
         assert [event.type for event in result] == ["snapshot", "session_focus"]
         assert result[0].sid == result[1].sid == "thread-1"
         assert transport.sent[-2:] == list(result)
+
+    asyncio.run(run())
+
+
+def test_web_handoff_refocus_restores_metadata_before_ack_and_query(monkeypatch):
+    async def run():
+        machine, transport = _mk_machine()
+        machine._codex_control_surface.begin("desktop")
+        machine._codex_control_surface.ready("desktop")
+        sid = "thread-restored"
+        ctx = _mk_ctx(sid, sid)
+        ctx.engine = "codex"
+        ctx.space = "code"
+        ctx.sdk = _Sdk()
+        ctx.sdk.model = "test-model"
+        ctx.sdk.effort = "high"
+        ctx.sdk.service_tier = "default"
+        ctx.sdk.approval = "never"
+        ctx.sdk.permission_profile = ":workspace-write"
+        ctx.sdk.web_search = "cached"
+        spawned = []
+        sent = []
+
+        async def no_op(*_args):
+            pass
+
+        async def spawn(**kwargs):
+            spawned.append(kwargs)
+            machine.sessions[ctx.key] = ctx
+            return ctx
+
+        async def query(target, command):
+            assert target is ctx
+            assert machine._codex_remote_enabled()
+            sent.append(command.prompt)
+
+        ctx.sdk.activate_runtime_events = no_op
+        monkeypatch.setattr(
+            machine_module, "codex_desktop_processes",
+            lambda _own: CodexDesktopScan(frozenset(), True),
+        )
+        monkeypatch.setattr(
+            machine._work.for_engine("codex"),
+            "get_by_session", lambda *_args, **_kwargs: None,
+        )
+        monkeypatch.setattr(machine, "_spawn", spawn)
+        monkeypatch.setattr(machine, "_resolve_codex_session_effort", no_op)
+        monkeypatch.setattr(machine, "_handle_immediate_query_unlocked", query)
+
+        await machine._process_command(_command("remote"))
+        # Ownership is machine-wide; only the browser knows which thread to
+        # restore. It must issue a new focus rather than just enabling input.
+        assert machine._codex_remote_enabled()
+        assert sid not in machine.sessions
+        transport.sent.clear()
+        command = SwitchSession(
+            session_id=sid, engine="codex", space="code",
+            cmd_id="restore-focus", client_id="client-1",
+        )
+        await machine._process_command(command)
+
+        assert len(spawned) == 1
+        assert spawned[0]["resume_id"] == sid
+        assert spawned[0]["engine"] == "codex"
+        assert spawned[0]["space"] == "code"
+        assert machine.focused_sid == sid
+        assert isinstance(transport.sent[-1], CommandAck)
+        assert transport.sent[-1].cmd_id == command.cmd_id
+        assert [event.type for event in transport.sent[:3]] == [
+            "replay_start", "replay_end", "snapshot",
+        ]
+        assert transport.sent[0].rebuild is True
+        assert transport.sent[0].generation == machine.instance_id
+        assert transport.sent[1].to_seq == 0
+        metadata = {event.type: event for event in transport.sent[:-1]}
+        assert "snapshot" in metadata and "session_focus" in metadata
+        assert metadata["model"].model == "test-model"
+        assert metadata["effort"].effort == "high"
+        assert metadata["perm"].mode == "never"
+        assert metadata["permission_profile"].profile == ":workspace-write"
+        assert metadata["fast"].on is False
+        assert metadata["state"].state == "idle"
+        assert "error" not in metadata
+
+        await machine._handle_query(Query(
+            sid=sid, prompt="continue restored thread", msg_id="restored-query",
+        ))
+        assert sent == ["continue restored thread"]
+
+        # A reliable retry must not rewind an already-progressed live stream.
+        transport.sent.clear()
+        await machine._process_command(command)
+        assert not any(event.type == "replay_start" for event in transport.sent)
+        assert isinstance(transport.sent[-1], CommandAck)
+        assert len(spawned) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("wrong_space", [False, True])
+def test_failed_refocus_returns_correlated_error_before_ack(
+    monkeypatch, wrong_space,
+):
+    async def run():
+        machine, transport = _mk_machine()
+        command = SwitchSession(
+            session_id="failed-restore", engine="codex", space="code",
+            cmd_id="failed-focus", client_id="client-1",
+        )
+        monkeypatch.setattr(
+            machine._work.for_engine("codex"), "get_by_session",
+            lambda *_args, **_kwargs: (
+                SimpleNamespace(work_id="work-1") if wrong_space else None),
+        )
+
+        async def failed_spawn(**_kwargs):
+            assert not wrong_space
+            return None
+
+        monkeypatch.setattr(machine, "_spawn", failed_spawn)
+        await machine._process_command(command)
+
+        assert [event.type for event in transport.sent] == [
+            "error", "command_ack",
+        ]
+        error = transport.sent[0]
+        assert error.code == ("auth" if wrong_space else "cc_crash")
+        assert error.sid == command.session_id
+        assert error.request_id == command.cmd_id
+        assert error.to == command.client_id
+        assert command.session_id not in machine.sessions
 
     asyncio.run(run())
 

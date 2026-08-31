@@ -10,7 +10,7 @@ const WEBKIT_GOAL_PLAN_TESTS = /[Pp]lan|[Gg]oal/;
 
 export default defineConfig({
   testDir: "./tests",
-  testMatch: "history-browser.spec.ts",
+  testMatch: ["history-browser.spec.ts", "control-surface-browser.spec.ts"],
   fullyParallel: false,
   workers: 1,
   retries: process.env.CI ? 2 : 0,

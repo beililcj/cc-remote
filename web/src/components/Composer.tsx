@@ -666,8 +666,9 @@ export function Composer(p: Props) {
     : null;
   const permissionProfileName = permissionProfileLabel(
     p.permissionProfile, p.permissionProfiles);
+  const unresolvedControl = p.surfaceLocked ? "未就绪" : "读取中";
   const modeLabel = p.engine === "codex"
-    ? (permissionProfileName ?? perm?.short ?? "环境读取中")
+    ? (permissionProfileName ?? perm?.short ?? `环境${unresolvedControl}`)
     : (perm?.short ?? "Mode loading");
   const stateZh: Record<State, string> = { idle: "空闲", running: "运行中", interrupting: "打断中", draining: "收尾中" };
   const modeCls = perm?.id === "plan" ? " plan"
@@ -934,12 +935,12 @@ export function Composer(p: Props) {
               disabled={locked}
               title={deferredClaudeControls
                 ? `Remote 接管后模型：${model?.name ?? "读取中"}；不是${externalClaudeOwner}当前模型`
-                : "选择模型"}>{model?.name ?? "模型读取中"}</button>
+                : "选择模型"}>{model?.name ?? `模型${unresolvedControl}`}</button>
             <button className="hint-ctl" onClick={() => setSheetKind("efforts")}
               disabled={locked}
               title={deferredClaudeControls
                 ? `Remote 接管后思考强度：${effortName ?? "读取中"}；不是${externalClaudeOwner}当前强度`
-                : "思考强度"}>{effortName ?? "强度读取中"}</button>
+                : "思考强度"}>{effortName ?? `强度${unresolvedControl}`}</button>
             {p.engine === "codex" && p.collaborationMode === "plan" && (
               <button
                 className="hint-ctl collaboration-chip plan"
@@ -955,7 +956,7 @@ export function Composer(p: Props) {
                 onClick={() => p.onSetServiceTier?.("toggle")}
                 disabled={locked}
                 title="Fast 服务档位:快 / 标准(下条消息生效)"
-              >{p.fast == null ? "档位读取中" : p.fast ? "快速" : "标准"}</button>
+              >{p.fast == null ? `档位${unresolvedControl}` : p.fast ? "快速" : "标准"}</button>
             )}
             {p.engine === "codex" && (
               <UsageMeter

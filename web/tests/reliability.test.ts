@@ -1159,9 +1159,9 @@ assert.equal(HISTORY_INITIAL_PAGE, 4,
 assert.equal(HISTORY_MORE_PAGE, 12,
   "older history must be delivered in bounded follow-up pages");
 const historyBeforeResume = historyAppSource.match(
-  /requestHistory\([\s\S]{0,160}?HISTORY_INITIAL_PAGE\);\s*(?:ws\.|wsRef\.current(?:\?\.|\.))sendSwitchSession/g,
+  /requestHistory\([\s\S]{0,160}?HISTORY_INITIAL_PAGE\);\s*(?:const switchRequestId = )?(?:ws\.|wsRef\.current(?:\?\.|\.))sendSwitchSession/g,
 ) ?? [];
-assert.equal(historyBeforeResume.length, 3,
+assert.equal(historyBeforeResume.length, 4,
   "every existing-session activation must request first paint before engine resume");
 assert.match(historyAppSource,
   /if \(msg\.type === "session_list" && !ownership\) return;[\s\S]*historySessionListsRef/,
@@ -19265,5 +19265,38 @@ aliasSteerSocket.receive({
 assert.equal(aliasSteerRelay.pendingQueryFor("alias-steer"), null,
   "UserMsg.client_msg_id releases a full-history steer acceptance latch");
 aliasSteerRelay.stop();
+
+function testSwitchAcknowledgements() {
+  const restoreAcks: string[] = [];
+  const restoreRelay = new RelayWs({
+    onEvent: () => {},
+    onConnState: () => {},
+    onCommandAck: (requestId) => restoreAcks.push(requestId),
+  });
+  restoreRelay.start();
+  const restoreSocket = FakeWebSocket.instances.at(-1);
+  assert.ok(restoreSocket);
+  restoreSocket.onopen?.();
+  restoreRelay.setSurface("codex", "code");
+  restoreRelay.setFocusedSid("restore-thread", "codex", "code");
+  const restoreRequestId = restoreRelay.sendSwitchSession("restore-thread", "codex", "code");
+  assert.ok(restoreRequestId, "session restoration exposes its reliable command identity");
+  const restoreFrame = JSON.parse(restoreSocket.sent.at(-1)!);
+  assert.equal(restoreFrame.cmd_id, restoreRequestId);
+  restoreSocket.receive({
+    type: "command_ack", cmd_id: restoreRequestId, client_id: "another-browser",
+  });
+  assert.deepEqual(restoreAcks, [], "another browser's ACK must not complete restoration");
+  restoreSocket.receive({
+    type: "command_ack", cmd_id: restoreRequestId, client_id: restoreFrame.client_id,
+  });
+  assert.deepEqual(restoreAcks, [restoreRequestId]);
+  restoreSocket.receive({
+    type: "command_ack", cmd_id: restoreRequestId, client_id: restoreFrame.client_id,
+  });
+  assert.deepEqual(restoreAcks, [restoreRequestId], "duplicate ACKs cannot complete a newer restore");
+  restoreRelay.stop();
+}
+testSwitchAcknowledgements();
 
 console.log("web reliability tests passed");

@@ -159,8 +159,11 @@ commands:
   and stops the shared daemon. Returning to Web requires Codex Desktop to be
   fully closed. While Desktop owns Code, the web can still read the local session
   catalog and rollout history, but creation, prompts, renames, archives, deletes,
-  forks, and execution controls remain read-only. The switch is absent from
-  Claude and Work and does not change either runtime.
+  forks, and execution controls remain read-only. On return to Web, each browser
+  automatically resumes its own focused session and refreshes model and permission
+  metadata before enabling input. A failed resume keeps input read-only and asks
+  the user to reselect the session to retry; no new or copied thread is needed.
+  The switch is absent from Claude and Work and does not change either runtime.
 - **Concurrent Codex accounts:** `CC_REMOTE_CODEX_PROFILES_JSON` or
   `CC_REMOTE_CODEX_PROFILES_FILE` can register up to 32 fully isolated
   `CODEX_HOME` profiles. Each profile owns its login,
