@@ -161,3 +161,65 @@ def test_exact_catalog_old_schema_with_provider_preserves_uncertainty(tmp_path):
 
     assert codex_sessions.codex_exact_catalog_rows(
         ["old-schema-child"], codex_home=home) is None
+
+
+def test_local_catalog_lists_active_and_archived_without_rpc(tmp_path):
+    home = tmp_path / ".codex"
+    home.mkdir()
+    (home / "config.toml").write_text(
+        'model_provider = "openai"\n', encoding="utf-8")
+    with sqlite3.connect(home / "state_5.sqlite") as db:
+        db.execute(
+            """CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                cwd TEXT,
+                name TEXT,
+                preview TEXT,
+                updated_at INTEGER,
+                archived INTEGER,
+                model_provider TEXT
+            )"""
+        )
+        db.executemany(
+            "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("active", "/repo/a", "Active", "hello", 20, 0, "openai"),
+                ("archived", "/repo/b", None, "old", 10, 1, "openai"),
+                ("foreign", "/repo/x", "Secret", "no", 30, 0, "other"),
+            ],
+        )
+
+    rows = codex_sessions.list_codex_sessions_local(10, codex_home=home)
+
+    assert rows is not None
+    assert [row["session_id"] for row in rows] == ["active", "archived"]
+    assert rows[0]["summary"] == "Active"
+    assert rows[1]["tag"] == "archived"
+
+
+def test_local_catalog_orders_by_newest_available_timestamp(tmp_path):
+    home = tmp_path / ".codex"
+    home.mkdir()
+    with sqlite3.connect(home / "state_5.sqlite") as db:
+        db.execute(
+            """CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                recency_at INTEGER,
+                updated_at INTEGER,
+                archived INTEGER
+            )"""
+        )
+        db.executemany(
+            "INSERT INTO threads VALUES (?, ?, ?, ?)",
+            [
+                ("newest-update", 1, 100, 0),
+                ("newest-recency", 50, 50, 0),
+            ],
+        )
+
+    rows = codex_sessions.list_codex_sessions_local(10, codex_home=home)
+
+    assert rows is not None
+    assert [row["session_id"] for row in rows] == [
+        "newest-update", "newest-recency",
+    ]

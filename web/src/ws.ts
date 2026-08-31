@@ -725,6 +725,15 @@ export class RelayWs {
     return this.send({ v: PROTOCOL_VERSION, type: "takeover", sid, ts: nowTs() });
   }
 
+  sendSetCodexControlSurface(target: "remote" | "desktop"): boolean {
+    return this.send({
+      v: PROTOCOL_VERSION,
+      type: "set_codex_control_surface",
+      target,
+      ts: nowTs(),
+    });
+  }
+
   sendSetModel(model: string): void {
     this.send({ v: PROTOCOL_VERSION, type: "set_model", model, ts: nowTs(), ...this.sidObj() });
   }
@@ -917,9 +926,10 @@ export class RelayWs {
     engine: "cc" | "claude" | "codex",
     cwd?: string | null,
     codexProfileId?: string | null,
+    space: Space = "code",
   ): void {
     const frame: Record<string, unknown> = {
-      v: PROTOCOL_VERSION, type: "get_models", engine,
+      v: PROTOCOL_VERSION, type: "get_models", engine, space,
       client_id: this.clientId, ts: nowTs(),
     };
     if (cwd) frame.cwd = cwd;

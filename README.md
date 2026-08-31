@@ -4,7 +4,7 @@
 
 自托管 · 双引擎 · 多会话 · 实时过程 · 响应式 Web
 
-**当前版本：v3.0.0** · Wire protocol v35
+**当前版本：v3.0.0** · Wire protocol v36
 
 [English](README_en.md) ·
 [5 分钟上手](#本地快速开始一台机器5-分钟) ·
@@ -134,7 +134,12 @@ Code 会话按两家 CLI 的真实控制面协同，不替换官方命令：
   单独安装；但 CLI 必须同时支持 `app-server daemon` 和 `app-server proxy` 才能共享
   这条控制面。如果本机版本或 daemon 不可用，cc-remote 会降级到私有 stdio
   app-server：Remote 仍可独立控制会话，但无法再与原生 Codex CLI/App 实时双向协同。
-  `CC_REMOTE_CODEX_DAEMON=off` 会强制使用这个私有路径，仅建议用于故障排查。
+  `CC_REMOTE_CODEX_DAEMON=off` 会强制使用这个私有路径，仅建议用于故障排查。Codex
+  Code 顶栏提供一个全局 **Web / Desktop** 控制权开关，不按会话分别切换：交给
+  Desktop 前会确认所有 Remote 任务已结束、释放全部 Codex Code 连接并停止共享
+  daemon；切回 Web 前必须完全退出 Codex Desktop。Desktop 接管时网页仍可读取本地
+  会话列表和 rollout 历史，但新建、发送、重命名、归档、删除、派生和控制项保持只读。
+  该开关不会出现在 Claude 或 Work 界面，也不改变它们的运行状态。
 - **同时使用多个 Codex 账号：**可通过 `CC_REMOTE_CODEX_PROFILES_JSON` 或
   `CC_REMOTE_CODEX_PROFILES_FILE` 注册最多 32 个完整、互相隔离的 `CODEX_HOME`。
   每个 Profile 使用自己的登录状态、配置、
@@ -466,12 +471,12 @@ npm --prefix web run build   # 产出 web/dist/
 
 > 现在网页**不再把 token 烤进 JS**：登录改为向中继 POST 口令换取短期会话 token。所以构建不需要任何 `VITE_*` 变量。
 
-> **升级到协议 v35**：线协议会严格拒绝版本不一致。请在同一次维护窗口部署
+> **升级到协议 v36**：线协议会严格拒绝版本不一致。请在同一次维护窗口部署
 > `cc_remote/` 和新的 `web/dist/`，然后依次重启 relay、wrapper；不要新旧版本滚动混跑。
 > 升级期间已有 WebSocket 会短暂重连，relay 重启也会要求浏览器重新登录。已打开的
 > 旧版页面必须做一次**硬刷新**（重新加载新的带 hash 静态资源），仅重新登录不够。
-> 手工发布时先停本机 wrapper，再停服更新 relay + web，最后启动 v35 relay 和
-> v35 wrapper；这样旧 wrapper 不会占住同一 `machine_id` 的连接槽。若从 v34 以前的
+> 手工发布时先停本机 wrapper，再停服更新 relay + web，最后启动 v36 relay 和
+> v36 wrapper；这样旧 wrapper 不会占住同一 `machine_id` 的连接槽。若从 v34 以前的
 > 版本跨级升级，仍须执行 v34 引入的 Work SQLite 迁移保护：启动新 wrapper 前用
 > `deploy/work_registry_snapshot.py snapshot` 保存两个注册表。回滚时先停新版本、恢复
 > 该快照，再切回旧代码；不要在 wrapper 运行时只复制主 `.sqlite3` 文件而漏掉 WAL。
@@ -528,7 +533,7 @@ sudo bash ~/cc-remote-upload/deploy/setup-vps.sh \
 脚本会：装 `python3-venv` + Caddy、建 `ccremote` 系统用户、创建不可变 release
 和 release-local venv、合并 Caddy 配置、原子切换 `current`，再重启 relay。若新
 relay 重启或健康检查失败，`current`、Caddyfile、systemd unit 会作为一个事务全部
-恢复，并验证旧 release 的 `/healthz`。成功后再启动 v35 wrapper。
+恢复，并验证旧 release 的 `/healthz`。成功后再启动 v36 wrapper。
 
 验证：
 
@@ -656,7 +661,7 @@ HTTPS_PROXY=http://your-proxy:port      # SOCKS 用 ALL_PROXY=socks5://...
 | `CC_REMOTE_CODEX_DAEMON` | `auto` | Code 默认连接 Codex 官方共享 daemon；`off` 强制使用私有 stdio app-server，并失去与原生 Codex CLI/App 的实时双向协同。Work 始终私有，不受此项影响。 |
 | `CC_REMOTE_CODEX_PROFILES_JSON` | 空 | 可选 Codex 多账号注册表；格式为 `{profile_id:{"label":"…","home":"/绝对/CODEX_HOME","default":true}}`。最多 32 项、home 必须唯一，且必须且只能有一个默认项。每项使用独立 daemon；Code 合并展示并按标签区分，Codex Work 新会话和定时任务可选择任一项。空值保持单账号兼容。显式 JSON 优先于文件。 |
 | `CC_REMOTE_CODEX_PROFILES_FILE` | 空（macOS LaunchAgent 为 `~/.cc-remote/codex-profiles.json`） | 可选注册表 JSON 文件；必须是有上限的普通文件。文件不存在等同单账号，便于先安装再配置。 |
-| `CC_REMOTE_STATE_DIR` | `~/.cc-remote` | 本机 wrapper 状态目录。账号切换 hook 与 wrapper 必须使用同一个值，daemon 代际屏障保存在其中；不包含 Codex 凭据。 |
+| `CC_REMOTE_STATE_DIR` | `~/.cc-remote` | 本机 wrapper 状态目录。账号切换 hook 与 wrapper 必须使用同一个值，daemon 代际屏障和 Codex Code 全局控制权状态保存在其中；不包含 Codex 凭据。 |
 | `CC_CWD` | 当前目录 | 新会话默认工作目录。Claude `--resume` 靠它定位 `~/.claude/projects/` 下的会话文件，**必须对**；Codex 恢复时会优先从 rollout 取原 cwd。 |
 | `CC_RESUME_SESSION_ID` | 空 | 恢复指定会话 UUID；留空开新会话。首次启动后 id 会持久化到 `~/.cc-remote/`。 |
 | `CLAUDE_WORK_ROOT` | `~/.claude/cc-remote/work` | Claude Work 的私有注册表、资料库、会话目录和策略文件根目录。 |

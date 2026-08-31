@@ -143,6 +143,8 @@ interface Props {
   codexProfileId?: string | null;
   autoFocus?: boolean;
   createError?: string | null;
+  locked?: boolean;
+  lockedMessage?: string;
   workDashboard?: WorkDashboard | null;
   selectedProjectId?: string | null;
   onSelectProject?: (projectId: string | null) => void;
@@ -241,6 +243,7 @@ export function NewChatView({ cwd, controlScopeKey,
   space = "code", engine = "claude",
   catalog = {}, model = null, effort = null,
   defaultModel = null, defaultEffort = null, autoFocus = true, createError,
+  locked = false, lockedMessage,
   codexProfiles = [], defaultCodexProfileId = null, codexProfileId = null,
   workDashboard, selectedProjectId, onSelectProject, onManageWork, onPickCwd,
   onPickModel, onPickEffort, onPickCodexProfile,
@@ -328,7 +331,8 @@ export function NewChatView({ cwd, controlScopeKey,
     ? "所选 Codex 账号已移除，请重新选择。"
     : selectedCodexProfile?.error ?? null;
   const canSend = (text.trim().length > 0 || hasAttachments || pastes.length > 0)
-    && !creating && !importing && !selectedProfileMissing;
+    && !creating && !importing && !selectedProfileMissing && !locked;
+  const controlsDisabled = creating || importing || locked;
   const modelList = modelsFor(engine, catalog);
   const effectiveModel = model ?? defaultModel;
   const effortList = newChatEfforts(engine, effectiveModel, catalog);
@@ -369,7 +373,7 @@ export function NewChatView({ cwd, controlScopeKey,
   }))];
 
   const onPick = async (fl: FileList | File[] | null) => {
-    if (importing) return;
+    if (importing || locked) return;
     setImporting(true);
     try {
       const batch = await pickFiles(
@@ -407,7 +411,7 @@ export function NewChatView({ cwd, controlScopeKey,
       return;
     }
     const prompt = composed.prompt;
-    if ((!prompt && !hasAttachments) || creating || importing
+    if ((!prompt && !hasAttachments) || creating || importing || locked
         || selectedProfileMissing) return;
     setCreating(true);
     const queued = onSend(
@@ -435,7 +439,7 @@ export function NewChatView({ cwd, controlScopeKey,
   };
   const cwdButton = (
     <button className="newchat-cwd" onClick={onPickCwd}
-      title="更改工作目录" disabled={creating}>
+      title="更改工作目录" disabled={controlsDisabled}>
       <Icon name="folder" size={16} />
       <span className="newchat-cwd-path">
         {cwd === "~" ? "~ · 主目录" : (cwd || "未指定目录")}
@@ -451,7 +455,7 @@ export function NewChatView({ cwd, controlScopeKey,
       <span>账号</span>
       <select value={codexProfileId ?? ""}
         onChange={(event) => onPickCodexProfile?.(event.target.value)}
-        disabled={creating || importing || !onPickCodexProfile}
+        disabled={controlsDisabled || !onPickCodexProfile}
         aria-label="选择 Codex 账号">
         {selectedProfileMissing && codexProfileId && (
           <option value={codexProfileId} disabled>已移除账号</option>
@@ -552,15 +556,17 @@ export function NewChatView({ cwd, controlScopeKey,
               </span>
             ))}
             <PasteCards pastes={pastes} onChange={setPastes}
-              disabled={creating || importing} />
+              disabled={controlsDisabled} />
           </div>
         )}
 
         <textarea className="newchat-input"
-          placeholder={space === "work" ? "描述要完成的工作，或上传文档、表格、演示…" : "发条消息开始…"} ref={taRef}
+          placeholder={locked ? lockedMessage
+            : space === "work" ? "描述要完成的工作，或上传文档、表格、演示…"
+              : "发条消息开始…"} ref={taRef}
           value={text} onChange={(e) => setText(e.target.value)} onPaste={onPaste}
           autoFocus={autoFocus} rows={3}
-          disabled={creating || importing}
+          disabled={controlsDisabled}
           onCompositionStart={() => imeSubmitRef.current.startComposition()}
           onCompositionEnd={(e) => {
             imeSubmitRef.current.endComposition();
@@ -582,7 +588,7 @@ export function NewChatView({ cwd, controlScopeKey,
                 ? fileRef.current : photoRef.current)?.click()}
               aria-label={space === "work" ? "添加资料" : "添加照片"}
               title={space === "work" ? "添加资料" : "添加照片"}
-              disabled={creating || importing}>
+              disabled={controlsDisabled}>
               <Icon name="plus" size={18} />
             </button>
             <input ref={photoRef} type="file" accept="image/*" multiple
@@ -592,13 +598,13 @@ export function NewChatView({ cwd, controlScopeKey,
               onChange={(e) => { void onPick(e.target.files); e.target.value = ""; }} />
             <button type="button" className="hint-ctl"
               onClick={() => setSheetKind("models")}
-              title="选择模型" disabled={creating || importing || !onPickModel}>
+              title="选择模型" disabled={controlsDisabled || !onPickModel}>
               {modelLabel}
             </button>
             <button type="button" className="hint-ctl"
               onClick={() => setSheetKind("efforts")}
               title="选择思考强度"
-              disabled={creating || importing || !onPickEffort}>
+              disabled={controlsDisabled || !onPickEffort}>
               {effortLabel}
             </button>
             {engine === "codex" && space === "code" && (
@@ -607,7 +613,7 @@ export function NewChatView({ cwd, controlScopeKey,
                   setPermissionsOpen(true);
                   onGetPermissionProfiles?.(cwd);
                 }}
-                disabled={creating || importing}
+                disabled={controlsDisabled}
                 title={`执行环境：${permissionProfileLabel(permissionProfile) ?? "默认"}；审批：${permissionMode}；网页搜索：${webSearch ?? "默认"}`}>
                 <Icon name="shield" size={15} />
                 <span>{permissionProfileLabel(permissionProfile) ?? "默认环境"}</span>
@@ -618,7 +624,9 @@ export function NewChatView({ cwd, controlScopeKey,
           <div className="newchat-foot-right">
             <span className="newchat-hint">{createError
               ? `创建失败：${createError}`
-              : importing ? "正在导入附件…" : creating ? "正在创建会话…" : "Enter 发送"}</span>
+              : locked ? lockedMessage
+                : importing ? "正在导入附件…"
+                  : creating ? "正在创建会话…" : "Enter 发送"}</span>
             <button className="newchat-send"
               onPointerDown={() => {
                 if (imeSubmitRef.current.shouldCommitBeforeButtonSubmit()) taRef.current?.blur();

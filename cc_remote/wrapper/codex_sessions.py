@@ -398,63 +398,165 @@ def codex_exact_catalog_rows(
     except (OSError, sqlite3.Error):
         return None
 
-    rows: list[dict[str, Any]] = []
-    for raw in records:
-        record = dict(raw)
-        session_id = record.get("id")
-        if (
-            not isinstance(session_id, str)
-            or not _SAFE_SESSION_ID.fullmatch(session_id)
-        ):
-            continue
-        timestamps: list[float] = []
-        for name, scale in (
-            ("recency_at", 1),
-            ("updated_at", 1),
-            ("created_at", 1),
-            ("recency_at_ms", 1000),
-            ("updated_at_ms", 1000),
-            ("created_at_ms", 1000),
-        ):
-            value = record.get(name)
-            if (
-                isinstance(value, (int, float))
-                and not isinstance(value, bool)
-                and math.isfinite(value)
-                and value >= 0
-            ):
-                timestamps.append(value / scale)
-        modified = max(timestamps, default=None)
-        modified_text = (
-            str(int(modified))
-            if modified is not None and modified.is_integer()
-            else str(modified) if modified is not None else None
-        )
-        preview = next((
-            value for value in (
-                record.get("preview"),
-                record.get("first_user_message"),
-                record.get("title"),
-            )
-            if isinstance(value, str) and value
-        ), None)
-        archived = bool(record.get("archived"))
-        rows.append({
-            "session_id": session_id,
-            "summary": _bounded_text(record.get("name"), 500),
-            "first_prompt": _bounded_text(preview, 2000),
-            "cwd": _bounded_text(record.get("cwd"), 4096),
-            "last_modified": modified_text,
-            "git_branch": _bounded_text(record.get("git_branch"), 500),
-            "forked_from_id": None,
-            "status": None,
-            "tag": "archived" if archived else None,
-        })
+    rows = [
+        row
+        for raw in records
+        if (row := _state_record_to_catalog_row(dict(raw))) is not None
+    ]
     rows.sort(
         key=lambda item: _updated_sort_key(item.get("last_modified")),
         reverse=True,
     )
     return rows
+
+
+def list_codex_sessions_local(
+    limit: int = 60,
+    *,
+    codex_home: str | os.PathLike[str] | None = None,
+) -> Optional[list[dict[str, Any]]]:
+    """Read a bounded sidebar catalog without starting an app-server.
+
+    Desktop ownership must not be broken by cc-remote's automatic sidebar
+    refresh. The state DB already contains the required presentation metadata,
+    so this path opens it strictly read-only. ``None`` preserves uncertainty
+    when the local schema cannot prove an account-scoped result.
+    """
+    per_state_limit = max(1, min(limit, _LIST_MAX_PER_ARCHIVE_STATE))
+    db_path = _state_db_path(codex_home)
+    if db_path is None:
+        return None
+    provider = codex_current_provider(codex_home=codex_home).strip()
+    try:
+        uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=1.0) as connection:
+            connection.row_factory = sqlite3.Row
+            schema = {
+                row["name"]
+                for row in connection.execute('PRAGMA table_info("threads")')
+                if isinstance(row["name"], str)
+            }
+            if "id" not in schema:
+                return None
+            if provider and "model_provider" not in schema:
+                return None
+            projections = []
+            for name in _EXACT_CATALOG_COLUMNS:
+                if name not in schema:
+                    continue
+                text_limit = _EXACT_CATALOG_TEXT_LIMITS.get(name)
+                projections.append(
+                    f'substr("{name}", 1, {text_limit}) AS "{name}"'
+                    if text_limit is not None else f'"{name}"'
+                )
+            timestamp_terms = [
+                (
+                    f'(CAST("{name}" AS REAL) / {scale})'
+                    if scale != 1 else f'CAST("{name}" AS REAL)'
+                )
+                for name, scale in (
+                    ("recency_at_ms", 1000),
+                    ("updated_at_ms", 1000),
+                    ("created_at_ms", 1000),
+                    ("recency_at", 1),
+                    ("updated_at", 1),
+                    ("created_at", 1),
+                )
+                if name in schema
+            ]
+            order = (
+                "MAX(" + ",".join(
+                    f"COALESCE({term}, -1)" for term in timestamp_terms
+                ) + ") DESC"
+                if len(timestamp_terms) > 1
+                else f"COALESCE({timestamp_terms[0]}, -1) DESC"
+                if timestamp_terms
+                else '"id" DESC'
+            )
+            records: list[sqlite3.Row] = []
+            archive_states = (False, True) if "archived" in schema else (False,)
+            for archived in archive_states:
+                predicates: list[str] = []
+                parameters: list[Any] = []
+                if "archived" in schema:
+                    predicates.append('COALESCE("archived", 0) = ?')
+                    parameters.append(1 if archived else 0)
+                if provider:
+                    predicates.append('"model_provider" = ?')
+                    parameters.append(provider)
+                where = f" WHERE {' AND '.join(predicates)}" if predicates else ""
+                parameters.append(per_state_limit)
+                records.extend(connection.execute(
+                    f"SELECT {','.join(projections)} FROM \"threads\""
+                    f"{where} ORDER BY {order} LIMIT ?",
+                    parameters,
+                ).fetchall())
+    except (OSError, sqlite3.Error):
+        return None
+
+    rows = [
+        row
+        for raw in records
+        if (row := _state_record_to_catalog_row(dict(raw))) is not None
+    ]
+    rows.sort(
+        key=lambda item: _updated_sort_key(item.get("last_modified")),
+        reverse=True,
+    )
+    return rows
+
+
+def _state_record_to_catalog_row(
+    record: dict[str, Any],
+) -> Optional[dict[str, Any]]:
+    session_id = record.get("id")
+    if (
+        not isinstance(session_id, str)
+        or not _SAFE_SESSION_ID.fullmatch(session_id)
+    ):
+        return None
+    timestamps: list[float] = []
+    for name, scale in (
+        ("recency_at", 1),
+        ("updated_at", 1),
+        ("created_at", 1),
+        ("recency_at_ms", 1000),
+        ("updated_at_ms", 1000),
+        ("created_at_ms", 1000),
+    ):
+        value = record.get(name)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value >= 0
+        ):
+            timestamps.append(value / scale)
+    modified = max(timestamps, default=None)
+    modified_text = (
+        str(int(modified))
+        if modified is not None and modified.is_integer()
+        else str(modified) if modified is not None else None
+    )
+    preview = next((
+        value for value in (
+            record.get("preview"),
+            record.get("first_user_message"),
+            record.get("title"),
+        )
+        if isinstance(value, str) and value
+    ), None)
+    return {
+        "session_id": session_id,
+        "summary": _bounded_text(record.get("name"), 500),
+        "first_prompt": _bounded_text(preview, 2000),
+        "cwd": _bounded_text(record.get("cwd"), 4096),
+        "last_modified": modified_text,
+        "git_branch": _bounded_text(record.get("git_branch"), 500),
+        "forked_from_id": None,
+        "status": None,
+        "tag": "archived" if bool(record.get("archived")) else None,
+    }
 
 
 def codex_model(

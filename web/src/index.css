@@ -111,6 +111,18 @@ body{
   color:var(--dim); background:var(--raised); border:1px solid var(--border-strong); }
 .engine-toggle:hover{ color:var(--accent-ink); border-color:var(--accent-line); }
 :root[data-engine="codex"] .engine-toggle{ color:var(--accent); background:var(--accent-weak); border-color:var(--accent-line); }
+.codex-surface-toggle{ display:inline-flex; align-items:center; gap:6px; height:36px; padding:0 9px;
+  flex:none; border:1px solid var(--border-strong); border-radius:9px; color:var(--dim);
+  background:var(--raised); font:650 10.5px/1 var(--mono); white-space:nowrap; transition:.16s; }
+.codex-surface-toggle:hover{ color:var(--text); border-color:var(--accent-line); }
+.codex-surface-toggle:disabled{ cursor:default; opacity:.62; }
+.codex-surface-dot{ width:7px; height:7px; flex:none; border-radius:50%; background:var(--faint); }
+.codex-surface-toggle.owner-remote{ color:var(--ok); background:var(--ok-weak); }
+.codex-surface-toggle.owner-remote .codex-surface-dot{ background:var(--ok); }
+.codex-surface-toggle.owner-desktop{ color:var(--accent-ink); background:var(--accent-weak); border-color:var(--accent-line); }
+.codex-surface-toggle.owner-desktop .codex-surface-dot{ background:var(--accent); }
+.codex-surface-toggle.switching .codex-surface-dot{ animation:pulse 1.1s ease-in-out infinite; }
+.codex-surface-toggle.blocked{ color:var(--warn); border-color:color-mix(in srgb,var(--warn) 35%,var(--border)); background:var(--warn-weak); }
 .newchat-engine{ display:inline-block; margin-left:8px; font-family:var(--mono); font-size:11px; font-weight:600;
   padding:3px 8px; border-radius:8px; vertical-align:middle; border:1px solid var(--border-strong); color:var(--dim); background:var(--raised); }
 .newchat-engine.codex{ color:var(--accent); background:var(--accent-weak); border-color:var(--accent-line); }
@@ -198,6 +210,7 @@ body{
   .hstat{ min-height:22px; gap:4px; padding:2px 6px 2px 5px; }
   .hstat .sd{ width:7px; height:7px; }
   .c-head .iconbtn,.c-head .engine-toggle{ min-height:40px; }
+  .codex-surface-toggle{ min-height:40px; height:40px; padding:0 7px; }
   .c-head .iconbtn{ width:40px; height:40px; }
   .engine-toggle{ padding-left:7px; padding-right:7px; }
 }
@@ -205,6 +218,8 @@ body{
   .c-head{ padding-left:4px; padding-right:3px; }
   .c-head .titlewrap{ flex-basis:56px; min-width:56px; }
   .c-head .iconbtn{ width:38px; }
+  .codex-surface-toggle{ width:38px; justify-content:center; padding:0; }
+  .codex-surface-label{ display:none; }
 }
 
 /* Authenticated header actions share one three-dot menu. The portal escapes

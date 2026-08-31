@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+- Upgrade the coordinated Wrapper/Relay/Web gate to protocol v36 and add one
+  machine-wide Web/Desktop ownership switch for Codex Code. Desktop handoff
+  releases every idle Remote Code context and stops the official shared daemon;
+  Web handoff remains fail-closed until the Desktop shell and its private
+  app-server have both exited. Desktop ownership keeps local catalog and rollout
+  history readable while blocking Code mutations, without changing Claude or
+  Codex Work.
 - Upgrade the coordinated Wrapper/Relay/Web gate to protocol v35. Exact Codex
   app-server and source-validated rollout terminals now travel independently of
   the narrative History projection, so a multi-hundred-MiB rollout cannot keep

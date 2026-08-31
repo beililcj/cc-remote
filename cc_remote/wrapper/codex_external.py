@@ -35,6 +35,7 @@ from cc_remote.wrapper.process_scan import (
     darwin_process_snapshot,
     process_command,
     process_command_environment_value,
+    process_owner_uid,
 )
 
 MAX_FDS_PER_PROCESS = 8192
@@ -132,6 +133,14 @@ class HolderScan:
     # profile buckets so 12 accounts do not perform 12 kernel-wide PID scans.
     darwin_snapshot: tuple[list[DarwinProcessInfo], bool] | None = field(
         default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class CodexDesktopScan:
+    """Exact Desktop writer/shell processes visible to the invoking user."""
+
+    processes: frozenset[ProcessIdentity]
+    complete: bool
 
 
 class CodexTuiLogTracker:
@@ -286,6 +295,127 @@ def _is_managed_shared_app_server(
         and b"--remote-control" in args
         and b"--listen" in args
     )
+
+
+def _is_codex_desktop_app_server(
+    args: tuple[bytes, ...] | None,
+) -> bool:
+    """Recognize a private app-server owned by Codex Desktop.
+
+    Remote's shared daemon includes ``--remote-control`` and its per-session
+    clients use ``app-server proxy``.  Codex Work and compatibility fallbacks
+    use the explicit ``--stdio`` spelling. Current Desktop builds launch a
+    direct app-server with ``features.code_mode_host=true`` and no transport
+    flag; older builds used ``--listen stdio://``. Any other direct app-server
+    is also an independent writer and must block Remote, while lifecycle
+    commands and wrapper-owned transports stay excluded.
+    """
+    if (
+        not args
+        or b"app-server" not in args
+        or b"proxy" in args
+        or b"--remote-control" in args
+        or b"--stdio" in args
+        or b"daemon" in args
+    ):
+        return False
+    for arg in args:
+        if arg == b"--listen":
+            return True
+        if arg.startswith(b"--listen="):
+            return True
+    return True
+
+
+def _is_codex_desktop_shell(
+    args: tuple[bytes, ...] | None,
+) -> bool:
+    """Recognize the Desktop shell even if its app-server has just exited."""
+    if not args:
+        return False
+    executable = args[0].lower()
+    if b"/codex.app/contents/" in executable:
+        return True
+    for arg in args:
+        marker = arg.find(b"--user-data-dir=")
+        if marker < 0:
+            continue
+        value = arg[marker + len(b"--user-data-dir="):]
+        # Some Electron children expose their whole displayed command line as
+        # one kernel argv item. Linux's Codex profile path has no spaces; macOS
+        # is already covered by the Codex.app executable check above.
+        value = value.split(b" ", 1)[0].strip(b"\"'")
+        value = value.rstrip(b"/\\").replace(b"\\", b"/")
+        if value.rsplit(b"/", 1)[-1].lower() == b"codex":
+            return True
+    return False
+
+
+def codex_desktop_processes(
+    own_processes: Iterable[ProcessIdentity] = (),
+    *,
+    proc_root: str = "/proc",
+    darwin_snapshot: tuple[list[DarwinProcessInfo], bool] | None = None,
+) -> CodexDesktopScan:
+    """Find live Codex Desktop writers or shell processes without signaling."""
+    own = set(own_processes)
+    current_uid = os.getuid() if hasattr(os, "getuid") else None
+    if sys.platform == "darwin" and proc_root == "/proc":
+        processes, complete = darwin_snapshot or darwin_process_snapshot()
+        matches: set[ProcessIdentity] = set()
+        for identity, _ppid, _tty_nr, args in processes:
+            if identity in own or not (
+                _is_codex_desktop_app_server(args)
+                or _is_codex_desktop_shell(args)
+            ):
+                continue
+            if current_uid is not None:
+                owner_uid = process_owner_uid(identity.pid)
+                if owner_uid is None:
+                    complete = False
+                    continue
+                if owner_uid != current_uid:
+                    continue
+            matches.add(identity)
+        return CodexDesktopScan(frozenset(matches), complete)
+
+    root = Path(proc_root)
+    matches: set[ProcessIdentity] = set()
+    complete = True
+    try:
+        processes = (entry for entry in root.iterdir() if entry.name.isdigit())
+        for index, proc_dir in enumerate(processes):
+            if index >= MAX_PROC_SCAN:
+                complete = False
+                break
+            try:
+                owner_uid = proc_dir.stat().st_uid
+            except OSError:
+                continue
+            if current_uid is not None and owner_uid != current_uid:
+                continue
+            proc_stat = _process_stat(proc_dir)
+            if proc_stat is None:
+                continue
+            identity = ProcessIdentity(int(proc_dir.name), proc_stat[1])
+            if identity in own:
+                continue
+            args = _process_cmdline(proc_dir)
+            if args is None:
+                if _process_start_ticks(proc_dir) == identity.start_ticks:
+                    complete = False
+                continue
+            if not (
+                _is_codex_desktop_app_server(args)
+                or _is_codex_desktop_shell(args)
+            ):
+                continue
+            if _process_start_ticks(proc_dir) != identity.start_ticks:
+                continue
+            matches.add(identity)
+    except OSError:
+        return CodexDesktopScan(frozenset(), False)
+    return CodexDesktopScan(frozenset(matches), complete)
 
 
 def _is_app_server_proxy(

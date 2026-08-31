@@ -25,6 +25,7 @@ from cc_remote.wrapper.codex_external import (
     CodexTuiLogTracker, HolderScan, ProcessIdentity,
     _darwin_writable_rollout_holders,
     codex_app_server_client_socket, codex_app_server_proxy_socket,
+    codex_desktop_processes,
     parse_turn_markers,
     writable_rollout_holders,
 )
@@ -66,6 +67,64 @@ def _fake_process(root: Path, pid: int, start: int, *, tty: int = 0,
 def _fake_fd(proc: Path, fd: int, target: Path, flags: int) -> None:
     (proc / "fd" / str(fd)).symlink_to(target)
     (proc / "fdinfo" / str(fd)).write_text(f"flags:\t0{flags:o}\n")
+
+
+def test_desktop_process_scan_excludes_remote_and_work_processes(tmp_path):
+    proc_root = tmp_path / "proc"
+    desktop = _fake_process(
+        proc_root,
+        90,
+        900,
+        cmdline=(
+            "codex", "-c", "features.code_mode_host=true",
+            "app-server", "--analytics-default-enabled",
+        ),
+    )
+    _fake_process(
+        proc_root,
+        91,
+        901,
+        cmdline=(
+            "codex", "app-server", "--remote-control",
+            "--listen", "unix:///tmp/codex.sock",
+        ),
+    )
+    _fake_process(
+        proc_root,
+        92,
+        902,
+        cmdline=("codex", "app-server", "--stdio"),
+    )
+    _fake_process(
+        proc_root,
+        93,
+        903,
+        cmdline=("codex", "app-server", "proxy"),
+    )
+    shell = _fake_process(
+        proc_root,
+        94,
+        904,
+        cmdline=(
+            "/usr/lib/chatgpt/ChatGPT --type=renderer "
+            "--user-data-dir=/home/test/.config/Codex --lang=zh-CN",
+        ),
+    )
+
+    scan = codex_desktop_processes(proc_root=str(proc_root))
+
+    assert scan.complete is True
+    assert scan.processes == frozenset({
+        ProcessIdentity(90, 900),
+        ProcessIdentity(94, 904),
+    })
+    assert desktop.exists()
+    assert shell.exists()
+    own_scan = codex_desktop_processes(
+        {ProcessIdentity(90, 900), ProcessIdentity(94, 904)},
+        proc_root=str(proc_root),
+    )
+    assert own_scan.processes == frozenset()
 
 
 def _codex_log_db(path: Path) -> sqlite3.Connection:

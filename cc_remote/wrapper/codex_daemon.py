@@ -613,6 +613,24 @@ class CodexDaemonManager:
             codex_bin, env, "app-server", "daemon", "restart")
         return result.returncode == 0
 
+    async def stop(
+        self, codex_bin: str, env: Mapping[str, str],
+    ) -> bool:
+        """Stop this profile's managed daemon through the official lifecycle."""
+        if self.mode == "off":
+            self.invalidate()
+            return True
+        async with self._lock:
+            try:
+                result = await self._run(
+                    codex_bin, env, "app-server", "daemon", "stop")
+                # A failed lifecycle command is not proof that the daemon is
+                # absent: ``version`` can fail for the same transport or CLI
+                # problem. Desktop handoff must therefore fail closed.
+                return result.returncode == 0
+            finally:
+                self.invalidate()
+
     async def _align_managed_daemon(
         self,
         codex_bin: str,

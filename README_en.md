@@ -4,7 +4,7 @@
 
 Self-hosted · Dual-engine · Multi-session · Live process · Responsive Web
 
-**Current release: v3.0.0** · Wire protocol v35
+**Current release: v3.0.0** · Wire protocol v36
 
 [中文](README.md) ·
 [5-minute quick start](#quick-start-local-one-machine-5-min) ·
@@ -153,7 +153,14 @@ commands:
   to a private stdio app-server: Remote can still control the session on its own,
   but it no longer has live bidirectional coordination with native Codex CLI/App.
   `CC_REMOTE_CODEX_DAEMON=off` forces this private path and is intended only for
-  troubleshooting.
+  troubleshooting. The Codex Code header includes one global **Web / Desktop**
+  ownership switch, never a per-session switch. Handing control to Desktop first
+  verifies that every Remote task is idle, releases all Codex Code connections,
+  and stops the shared daemon. Returning to Web requires Codex Desktop to be
+  fully closed. While Desktop owns Code, the web can still read the local session
+  catalog and rollout history, but creation, prompts, renames, archives, deletes,
+  forks, and execution controls remain read-only. The switch is absent from
+  Claude and Work and does not change either runtime.
 - **Concurrent Codex accounts:** `CC_REMOTE_CODEX_PROFILES_JSON` or
   `CC_REMOTE_CODEX_PROFILES_FILE` can register up to 32 fully isolated
   `CODEX_HOME` profiles. Each profile owns its login,
@@ -548,14 +555,14 @@ npm --prefix web run build   # produces web/dist/
 
 > The web client no longer bakes any token into the JS: login POSTs the password to the relay for a short-lived session token. So the build needs no `VITE_*` variables.
 
-> **Upgrading to protocol v35:** the wire gate rejects mixed versions. Deploy
+> **Upgrading to protocol v36:** the wire gate rejects mixed versions. Deploy
 > `cc_remote/` and the new `web/dist/` in one maintenance window, then restart the
 > relay and wrapper; do not run a rolling mixture. Existing sockets reconnect
 > briefly, and a relay restart intentionally requires browsers to log in again.
 > Any already-open older page also needs one **hard refresh** to load the new hashed
 > assets; logging in again inside the old JavaScript bundle isn't sufficient.
 > For a manual release, stop the local wrapper first, stop and update relay + web,
-> then start the v35 relay and v35 wrapper so the old wrapper cannot occupy the
+> then start the v36 relay and v36 wrapper so the old wrapper cannot occupy the
 > slot for the same `machine_id`. When upgrading from a pre-v34 release, retain
 > the Work SQLite migration protection introduced by v34: a manual release must
 > run `deploy/work_registry_snapshot.py snapshot` before the new wrapper starts.
@@ -618,7 +625,7 @@ The script installs `python3-venv` + Caddy, creates the `ccremote` service user,
 builds an immutable release and its venv, merges Caddy configuration, atomically
 switches `current`, and restarts the relay. If restart/readiness fails, `current`,
 the Caddyfile, and the systemd unit roll back as one transaction and the previous
-release's `/healthz` is verified. Start the v35 wrapper after success.
+release's `/healthz` is verified. Start the v36 wrapper after success.
 
 Verify:
 
@@ -749,7 +756,7 @@ HTTPS_PROXY=http://your-proxy:port      # for SOCKS use ALL_PROXY=socks5://...
 | `CC_REMOTE_CODEX_DAEMON` | `auto` | Code prefers Codex's official shared daemon; `off` forces private stdio app-server and loses live bidirectional coordination with native Codex CLI/App. Work is always private and ignores this setting. |
 | `CC_REMOTE_CODEX_PROFILES_JSON` | empty | Optional multi-account registry in the form `{profile_id:{"label":"…","home":"/absolute/CODEX_HOME","default":true}}`. At most 32 unique homes are allowed and exactly one entry must be the default. Each entry owns an independent daemon; Code combines and labels their sessions, while new Codex Work sessions and schedules may select any entry. Empty preserves single-account compatibility. Inline JSON takes precedence over the file. |
 | `CC_REMOTE_CODEX_PROFILES_FILE` | empty (macOS LaunchAgent: `~/.cc-remote/codex-profiles.json`) | Optional bounded regular JSON file. A missing file means single-account mode, allowing installation before configuration. |
-| `CC_REMOTE_STATE_DIR` | `~/.cc-remote` | Local wrapper state directory. The account-switch hook and wrapper must use the same value; the daemon generation barrier stored here contains no Codex credentials. |
+| `CC_REMOTE_STATE_DIR` | `~/.cc-remote` | Local wrapper state directory. The account-switch hook and wrapper must use the same value; the daemon generation barrier and global Codex Code ownership state stored here contain no Codex credentials. |
 | `CC_CWD` | cwd | Default working directory for new sessions. Claude `--resume` needs it to locate `~/.claude/projects/` — **it must be correct**; Codex resume first recovers the original cwd from its rollout. |
 | `CC_RESUME_SESSION_ID` | empty | Resume a specific session UUID; empty starts fresh. The id is persisted to `~/.cc-remote/` after first start. |
 | `CLAUDE_WORK_ROOT` | `~/.claude/cc-remote/work` | Private Claude Work root for the registry, knowledge sources, sessions, and generated policy files. |

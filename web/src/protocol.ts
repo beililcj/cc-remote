@@ -89,6 +89,23 @@ export interface Steer extends Base { type: "steer"; sid: string; cmd_id: string
 export interface Interrupt extends Base { type: "interrupt" }
 export interface Takeover extends Base { type: "takeover"; sid: string; cmd_id: string }
 export interface TakeoverState extends Base { type: "takeover_state"; pending: boolean; message?: string | null }
+export type CodexControlSurface = "remote" | "desktop";
+export type CodexControlSurfacePhase = CodexControlSurface
+  | "releasing" | "acquiring" | "blocked";
+export interface SetCodexControlSurface extends Base {
+  type: "set_codex_control_surface";
+  target: CodexControlSurface;
+  cmd_id: string;
+  client_id: string;
+}
+export interface CodexControlSurfaceState extends Base {
+  type: "codex_control_surface_state";
+  state: CodexControlSurfacePhase;
+  active: CodexControlSurface;
+  target?: CodexControlSurface | null;
+  revision: number;
+  reason?: string | null;
+}
 export interface SessionControl extends Base {
   type: "session_control";
   control_mode: ControlMode;
@@ -418,7 +435,7 @@ export interface ArtifactInvalidated extends Base { type: "artifact_invalidated"
 // which reasoning levels it accepts — and `turn/start` does NOT validate the level
 // (it accepts `bogus-zzz`), so one we invent client-side only fails later inside the
 // model API. The server is authoritative; data.ts's table is a fallback.
-export interface GetModels extends Base { type: "get_models"; engine?: string | null; client_id?: string | null; cwd?: string | null; codex_profile_id?: string | null }
+export interface GetModels extends Base { type: "get_models"; engine?: string | null; space?: Space; client_id?: string | null; cwd?: string | null; codex_profile_id?: string | null }
 export interface CatalogModel {
   id: string;
   display_name: string;
@@ -570,7 +587,7 @@ export interface ContextReport extends Base {
 }
 
 export type ServerEvent =
-  | Pong | CommandAck | ReplayStart | ReplayEnd | Snapshot | StateEvent | QueryQueueState | QueuedQueryDetail | QueuedQueryUpdated | Model | Effort | Fast | CollaborationMode | BtwOpened | Perm | PermissionProfiles | PermissionProfile | WebSearch | ContextReport | DiffReport | FilePreview | FileSaveResult | PreviewAsset | PreviewAuthorizationRequired | PreviewAuthorizationResult | History | TurnDetail | HistoryImage | HistoryInvalidated | ArtifactInvalidated | Models | EngineCapabilities | TakeoverState | SessionControl
+  | Pong | CommandAck | ReplayStart | ReplayEnd | Snapshot | StateEvent | QueryQueueState | QueuedQueryDetail | QueuedQueryUpdated | Model | Effort | Fast | CollaborationMode | BtwOpened | Perm | PermissionProfiles | PermissionProfile | WebSearch | ContextReport | DiffReport | FilePreview | FileSaveResult | PreviewAsset | PreviewAuthorizationRequired | PreviewAuthorizationResult | History | TurnDetail | HistoryImage | HistoryInvalidated | ArtifactInvalidated | Models | EngineCapabilities | TakeoverState | CodexControlSurfaceState | SessionControl
   | AskUser | AskUserClosed | GoalState | CompletionState | StatusReport | Notice | RateLimitUpdate | RollbackResult
   | SessionList | SessionListInvalidated | SessionActivity | SessionFocus | SessionRekey | SessionForked | SessionMigrated | WorkDashboard | WorkArtifacts
   | DirList
@@ -578,7 +595,7 @@ export type ServerEvent =
   | ProcessEvent | TurnPlan | TurnDiff | TurnBinding
   | TurnEnd | ErrorMsg | WrapperDisconnected | WrapperReconnected | Hello;
 
-export const PROTOCOL_VERSION = 35;
+export const PROTOCOL_VERSION = 36;
 
 const CONTROL_MODES = new Set<ControlMode>([
   "remote", "codex_shared", "claude_broker", "external_cli", "agent_view", "desktop",

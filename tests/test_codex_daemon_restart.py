@@ -21,6 +21,7 @@ from cc_remote.codex_daemon_restart import (
     schedule_managed_daemon_restart,
     write_restart_state,
 )
+from cc_remote.wrapper.codex_control_surface import CodexControlSurfaceStore
 
 
 def test_bare_explicit_codex_binary_uses_path_lookup(monkeypatch):
@@ -318,3 +319,61 @@ def test_scheduled_worker_rechecks_epoch_after_drain_grace(
     state = read_restart_state(path)
     assert state is not None and state.epoch == newer_epoch
     assert state.phase == "restarting"
+
+
+def test_restart_cli_is_noop_while_desktop_owns_codex(tmp_path, monkeypatch):
+    store = CodexControlSurfaceStore(tmp_path)
+    store.begin("desktop")
+    store.ready("desktop")
+
+    def unexpected(**_kwargs):
+        raise AssertionError("Desktop ownership must suppress daemon restart")
+
+    monkeypatch.setattr(
+        restart_module, "schedule_managed_daemon_restart", unexpected)
+    assert restart_module.main([
+        "--detach", "--state-dir", str(tmp_path),
+    ]) == 0
+
+
+def test_scheduled_worker_rechecks_global_desktop_owner(tmp_path, monkeypatch):
+    path = restart_state_path(tmp_path)
+    epoch = "f" * 32
+    write_restart_state(path, epoch=epoch, phase="restarting")
+    store = CodexControlSurfaceStore(tmp_path)
+    store.begin("desktop")
+    store.ready("desktop")
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("Desktop ownership must suppress daemon restart")
+
+    monkeypatch.setattr(restart_module, "_run_official_restart", unexpected)
+    assert _scheduled_worker(
+        epoch=epoch,
+        codex_bin="/opt/codex",
+        state_dir=tmp_path,
+        timeout=None,
+        drain_grace=0,
+    ) == 0
+    assert read_restart_state(path).phase == "ready"
+
+
+def test_synchronous_restart_rechecks_owner_inside_worker_guard(
+    tmp_path, monkeypatch,
+):
+    store = CodexControlSurfaceStore(tmp_path)
+    store.begin("desktop")
+    store.ready("desktop")
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("Desktop ownership must suppress daemon restart")
+
+    monkeypatch.setattr(restart_module, "_run_official_restart", unexpected)
+    result = restart_managed_daemon(
+        codex_bin="/opt/codex",
+        state_dir=tmp_path,
+        timeout=1,
+    )
+
+    assert result.returncode == 0
+    assert read_restart_state(restart_state_path(tmp_path)).phase == "ready"

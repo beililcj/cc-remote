@@ -28,7 +28,7 @@ from cc_remote.attachments import (
     MAX_SINGLE_ATTACHMENT_BYTES,
 )
 
-PROTOCOL_VERSION = 35
+PROTOCOL_VERSION = 36
 
 # Codex Desktop renders a 53-week daily token-activity calendar. Keep the wire
 # payload to that same bounded window so an account response can never turn a
@@ -475,6 +475,29 @@ class TakeoverState(_Base):
     type: Literal["takeover_state"] = "takeover_state"
     pending: bool
     message: Optional[str] = Field(default=None, max_length=4096)
+
+
+class SetCodexControlSurface(_Command):
+    """Switch every Codex Code session between Web Remote and Desktop."""
+
+    type: Literal["set_codex_control_surface"] = "set_codex_control_surface"
+    target: Literal["remote", "desktop"]
+    cmd_id: WireId
+    client_id: WireId
+
+
+class CodexControlSurfaceState(_Base):
+    """Unsequenced machine-wide ownership state for Codex Code only."""
+
+    type: Literal["codex_control_surface_state"] = (
+        "codex_control_surface_state")
+    state: Literal[
+        "remote", "releasing", "desktop", "acquiring", "blocked",
+    ]
+    active: Literal["remote", "desktop"]
+    target: Optional[Literal["remote", "desktop"]] = None
+    revision: int = Field(ge=0)
+    reason: Optional[str] = Field(default=None, max_length=4096)
 
 
 class SessionControl(_Base):
@@ -1432,6 +1455,7 @@ class GetModels(_Command):
     """
     type: Literal["get_models"] = "get_models"
     engine: Optional[Literal["cc", "claude", "codex"]] = None
+    space: Space = "code"
     client_id: Optional[WireId] = None  # requester, so the wrapper routes Models back to=<client_id>
     # Claude defaults can depend on project/local settings, so resolve them in
     # the same directory the prospective new session will use.
@@ -2279,7 +2303,7 @@ class CompletionState(_Base):
 
 
 AnyMessage = Union[
-    Hello, Query, CancelQueuedQuery, GetQueuedQuery, QueuedQueryDetail, UpdateQueuedQuery, QueuedQueryUpdated, QueryQueueState, Steer, Interrupt, Takeover, TakeoverState, SessionControl, SetModel, SetEffort, SetServiceTier, SetCollaborationMode, SetPerm, GetPermissionProfiles, SetPermissionProfile, SetWebSearch, Fast, CollaborationMode, OpenBtw, CloseBtw, BtwOpened, GetContext, GetStatus, GetDiff, GetFilePreview, SaveMarkdown, GetPreviewAsset, AuthorizePreview, GetHistory, GetTurnDetail, GetHistoryImage, GetModels, GetEngineCapabilities, ManageEnginePlugin, ManageEngineSkill, ManageEngineHook, ListSessions, SwitchSession, NewSession, DeleteWorkSession, DeleteSession, RollbackSession, RollbackResult, CompactSession, StartReview, GetWorkDashboard, CreateWorkProject, DeleteWorkProject, AddWorkSource, DeleteWorkSource, CreateWorkPlugin, DeleteWorkPlugin, CreateWorkSchedule, DeleteWorkSchedule, GetWorkArtifacts, ListDir, Ping, Pong, CommandAck,
+    Hello, Query, CancelQueuedQuery, GetQueuedQuery, QueuedQueryDetail, UpdateQueuedQuery, QueuedQueryUpdated, QueryQueueState, Steer, Interrupt, Takeover, TakeoverState, SetCodexControlSurface, CodexControlSurfaceState, SessionControl, SetModel, SetEffort, SetServiceTier, SetCollaborationMode, SetPerm, GetPermissionProfiles, SetPermissionProfile, SetWebSearch, Fast, CollaborationMode, OpenBtw, CloseBtw, BtwOpened, GetContext, GetStatus, GetDiff, GetFilePreview, SaveMarkdown, GetPreviewAsset, AuthorizePreview, GetHistory, GetTurnDetail, GetHistoryImage, GetModels, GetEngineCapabilities, ManageEnginePlugin, ManageEngineSkill, ManageEngineHook, ListSessions, SwitchSession, NewSession, DeleteWorkSession, DeleteSession, RollbackSession, RollbackResult, CompactSession, StartReview, GetWorkDashboard, CreateWorkProject, DeleteWorkProject, AddWorkSource, DeleteWorkSource, CreateWorkPlugin, DeleteWorkPlugin, CreateWorkSchedule, DeleteWorkSchedule, GetWorkArtifacts, ListDir, Ping, Pong, CommandAck,
     ReplayStart, ReplayEnd, Snapshot, StateEvent, Model, Effort, Perm, PermissionProfiles, PermissionProfile, WebSearch, ContextReport, StatusReport, Notice, RateLimitUpdate, DiffReport, FilePreview, FileSaveResult, PreviewAsset, PreviewAuthorizationRequired, PreviewAuthorizationResult, History, TurnDetail, HistoryImage, HistoryInvalidated, ArtifactInvalidated, Models, EngineCapabilities, AskUser, AskUserClosed, AnswerQuestion,
     SessionList, SessionListInvalidated, SessionActivity, SessionFocus, SessionRekey, RenameSession, ArchiveSession, PinSession, WorkDashboard, WorkArtifacts,
     ForkSession, ForkSessionWorktree, SessionForked, MigrateSession, SessionMigrated, DirList,
@@ -2316,6 +2340,8 @@ _TYPE_MAP: dict[str, type[BaseModel]] = {
     "interrupt": Interrupt,
     "takeover": Takeover,
     "takeover_state": TakeoverState,
+    "set_codex_control_surface": SetCodexControlSurface,
+    "codex_control_surface_state": CodexControlSurfaceState,
     "session_control": SessionControl,
     "set_model": SetModel,
     "set_effort": SetEffort,

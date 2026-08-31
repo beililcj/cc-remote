@@ -49,6 +49,7 @@ import { WorkDashboardSheet } from "./components/WorkDashboardSheet";
 import { WorkArtifactsSheet } from "./components/WorkArtifactsSheet";
 import { CapabilitiesSheet, type HookDraft, type SkillDraft } from "./components/CapabilitiesSheet";
 import { TerminalControl } from "./components/TerminalControl";
+import { CodexControlSurfaceToggle } from "./components/CodexControlSurfaceToggle";
 import { DeviceSheet, type PairingState, type RemoteDevice } from "./components/DeviceSheet";
 import { HeaderMenu } from "./components/HeaderMenu";
 import {
@@ -105,7 +106,8 @@ import { classifyBtwOpened, consumeDiscardedBtwSnapshot, matchesBtwRequest,
   type CodexWebSearchMode, type PermissionProfileInfo,
   type CodexServiceTier, type CollaborationModeName,
   type DiffTheme, type Engine, type Space,
-  type SessionControl, type History, sessionControlLocksInput } from "./protocol";
+  type SessionControl, type History, type CodexControlSurfaceState,
+  sessionControlLocksInput } from "./protocol";
 import type { EngineCapabilities, EngineCapabilityItem, EngineCapabilityKind, WorkArtifactInfo, WorkDashboard } from "./protocol";
 import { isMarkdownPath } from "./preview-path";
 import { parseGitDiff } from "./diff";
@@ -273,6 +275,8 @@ export default function App() {
   const initialSpacesRef = useRef(readEngineSpaces(localStorage, initialEngineRef.current));
   const [engine, setEngine] = useState<Engine>(initialEngineRef.current);
   const [space, setSpace] = useState<Space>(initialSpacesRef.current[initialEngineRef.current]);
+  const [codexControlSurface, setCodexControlSurface] =
+    useState<CodexControlSurfaceState | null>(null);
   const spacesByEngineRef = useRef<Record<Engine, Space>>(initialSpacesRef.current);
   const [authed, setAuthed] = useState(false);
   const [authReady, setAuthReady] = useState(false);
@@ -631,6 +635,7 @@ export default function App() {
     if (previous === machineId) return;
     previousMachineRef.current = machineId;
     localStorage.setItem(MACHINE_KEY, machineId);
+    setCodexControlSurface(null);
     pendingCreateRef.current = null;
     createRequestsRef.current.clear();
     pendingSessionMigrationRef.current = null;
@@ -1421,7 +1426,7 @@ export default function App() {
       engine, space, newChatCwd, newChatCodexProfileId);
     if (!request) return;
     wsRef.current?.sendGetModels(
-      request.engine, request.cwd, request.codexProfileId);
+      request.engine, request.cwd, request.codexProfileId, space);
   }, [
     engine,
     newChatCwd,
@@ -1454,10 +1459,11 @@ export default function App() {
         || !focusedCodexProfileId
         || state.connState !== "connected" || !state.wrapperOnline) return;
     wsRef.current?.sendGetModels(
-      "codex", undefined, focusedCodexProfileId);
+      "codex", undefined, focusedCodexProfileId, space);
   }, [
     focusedCodexProfileId,
     focusedEngine,
+    space,
     state.connState,
     state.newChat,
     state.wrapperOnline,
@@ -1719,6 +1725,10 @@ export default function App() {
       const ws = new RelayWs({
         onEvent: (msg, ownership) => {
           if (!acceptsLifecycle()) return;
+          if (msg.type === "codex_control_surface_state") {
+            setCodexControlSurface(msg);
+            return;
+          }
           if (msg.type === "history_invalidated") {
             const session = stateRef.current.sessions.find(
               (candidate) => candidate.session_id === msg.session_id);
@@ -2879,7 +2889,7 @@ export default function App() {
             if (spaceRef.current === "work") {
               ws.sendGetWorkDashboard(engineRef.current);
             }
-            ws.sendGetModels("codex");
+            ws.sendGetModels("codex", undefined, undefined, spaceRef.current);
             const currentSid = stateRef.current.focusedSid;
             if (currentSid) requestHistory(
               currentSid, undefined, HISTORY_INITIAL_PAGE, msg.generation);
@@ -2941,7 +2951,7 @@ export default function App() {
             // Always fetch codex's catalog, not just when codex is the active engine:
             // the engine pill switches instantly and must render real models/efforts.
             // The wrapper caches it, so a refresh doesn't respawn an app-server.
-            ws.sendGetModels("codex");
+            ws.sendGetModels("codex", undefined, undefined, spaceRef.current);
           }
         },
         onAuthFail: () => {
@@ -2990,6 +3000,7 @@ export default function App() {
           setWorkArtifactsOpen(false);
           setWorkArtifactsBySid({});
           setCompletionReceipts({});
+          setCodexControlSurface(null);
           dispatch({ type: "reset" });
           setAuthed(false);
           void (async () => {
@@ -4424,6 +4435,7 @@ export default function App() {
       setForkWorktreeError(null);
       setBtwOpeningByParentSid({});
       setCompletionReceipts({});
+      setCodexControlSurface(null);
       dispatch({ type: "reset" });
       setAuthed(false);
     } catch {
@@ -4459,6 +4471,20 @@ export default function App() {
   const effectiveState = mergeSessionActivityState(
     focusedSessionState, rt.state, rt.mirroredRunning,
   ) ?? rt.state;
+  const visibleCodexCode = space === "code"
+    && (state.newChat ? engine === "codex" : focusedEngine === "codex");
+  const codexRemoteWritable = codexControlSurface?.active === "remote"
+    && codexControlSurface.state !== "releasing"
+    && codexControlSurface.state !== "acquiring";
+  const codexCodeSurfaceLocked = visibleCodexCode && !codexRemoteWritable;
+  const codexCodeSurfaceLockMessage = !codexControlSurface
+    ? "正在同步 Codex Code 控制位置…"
+    : codexControlSurface.reason
+      ?? (codexControlSurface.state === "acquiring"
+        ? "正在切回 cc-remote 网页控制…"
+        : codexControlSurface.state === "releasing"
+          ? "正在释放 Codex Code 给 Desktop…"
+          : "Codex Code 当前由 Desktop 接管，请用顶部按键切回网页控制。");
   // Fail closed when a migrated cache contains colliding display aliases. A
   // session-level running bit alone must never animate the wrong historical
   // row, another account, or a read-only browse projection.
@@ -4540,6 +4566,9 @@ export default function App() {
         }}
         onForkWorktree={openForkWorktree}
         onMigrate={openSessionMigration}
+        mutationLocked={space === "code" && engine === "codex"
+          && !codexRemoteWritable}
+        mutationLockMessage={codexCodeSurfaceLockMessage}
       />
       <DirPicker
         open={dirPickerOpen}
@@ -4589,6 +4618,14 @@ export default function App() {
           </div>
           <span className={`hstat ${effectiveState}`}><span className="sd" />
             <span className="hstat-label">{effectiveState}</span></span>
+          {visibleCodexCode && (
+            <CodexControlSurfaceToggle
+              state={codexControlSurface}
+              available={state.connState === "connected" && state.wrapperOnline}
+              onSwitch={(target) => (
+                wsRef.current?.sendSetCodexControlSurface(target) ?? false
+              )} />
+          )}
           {space === "code" && focusedSid && !state.newChat && (
             <TerminalControl control={rt.control} engine={focusedEngine}
               availability={state.connState !== "connected" || !state.wrapperOnline
@@ -4637,6 +4674,8 @@ export default function App() {
               : activeScopeKey}
             space={space}
             createError={createError}
+            locked={codexCodeSurfaceLocked}
+            lockedMessage={codexCodeSurfaceLockMessage}
             autoFocus={newChatAutoFocus}
             engine={engine}
             catalog={newChatCatalog}
@@ -4784,6 +4823,8 @@ export default function App() {
           catalog={focusedCatalog}
           connState={state.connState}
           wrapperOnline={state.wrapperOnline}
+          surfaceLocked={codexCodeSurfaceLocked}
+          surfaceLockMessage={codexCodeSurfaceLockMessage}
           sendMode={rt.sendMode}
           setSendMode={(m) => focusedSid && dispatch({
             type: "set_send_mode", sid: focusedSid, mode: m,

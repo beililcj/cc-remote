@@ -24,6 +24,7 @@ EXPECTED_COMMAND_HANDLERS = {
     "steer": "_handle_steer",
     "interrupt": "_handle_interrupt",
     "takeover": "_handle_takeover",
+    "set_codex_control_surface": "_handle_set_codex_control_surface",
     "set_model": "_handle_set_model",
     "set_effort": "_handle_set_effort",
     "set_service_tier": "_handle_set_service_tier",

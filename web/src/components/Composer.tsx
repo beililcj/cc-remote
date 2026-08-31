@@ -53,6 +53,8 @@ interface Props {
   state: State;
   connState: ConnState;
   wrapperOnline: boolean;
+  surfaceLocked?: boolean;
+  surfaceLockMessage?: string;
   sendMode: SendMode;
   setSendMode: (m: SendMode) => void;
   queue: PendingQuery[];
@@ -250,7 +252,7 @@ export function Composer(p: Props) {
       ) : null;
   const controlUi = p.control ? presentSessionControl(p.control) : legacyControl;
   // The connection and authoritative write state independently gate input.
-  const locked = offline || !!controlUi?.locked;
+  const locked = offline || !!p.surfaceLocked || !!controlUi?.locked;
   const externalClaudeOwner = p.engine === "claude"
     ? (p.control?.control_mode === "external_cli" ? "外部 CLI"
       : p.control?.control_mode === "agent_view" ? "Agent View"
@@ -679,7 +681,8 @@ export function Composer(p: Props) {
       value={input}
       placeholder={importing ? "正在安全导入附件…"
         : offline ? "机器离线 — 等待重连…"
-        : (controlUi?.placeholder
+        : (p.surfaceLocked ? p.surfaceLockMessage
+          : controlUi?.placeholder
           ?? (busy && (p.engine ?? "claude") === "codex"
             ? "输入以引导当前任务，或选择排队…"
             : placeholder))}

@@ -5583,6 +5583,7 @@ function reduceEvent(
     case "history_image":
     case "session_forked":
     case "session_list_invalidated":
+    case "codex_control_surface_state":
     case "hello":
       return state;
   }

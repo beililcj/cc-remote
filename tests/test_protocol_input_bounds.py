@@ -201,7 +201,9 @@ def test_known_dynamic_control_values_remain_supported():
     assert SetCollaborationMode(mode="plan").mode == "plan"
     assert SetCollaborationMode(mode="default").mode == "default"
     assert SetPerm(mode="on-request").mode == "on-request"
-    assert GetModels(engine="cc", cwd="/tmp/project").cwd == "/tmp/project"
+    models = GetModels(engine="cc", cwd="/tmp/project")
+    assert models.cwd == "/tmp/project"
+    assert models.space == "code"
     assert GetEngineCapabilities(
         engine="codex", skills_only=True
     ).skills_only is True

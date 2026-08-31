@@ -183,6 +183,16 @@ async def codex_catalog(
         return data
 
 
+def cached_codex_catalog(*, codex_home: str | None = None) -> list[dict]:
+    """Return the last in-process catalog without starting an app-server."""
+    cache_key = _profile_cache_key(codex_home)
+    cached = (
+        _cache if not cache_key
+        else _profile_cache.get(cache_key, (None, 0.0))[0]
+    )
+    return [dict(item) for item in (cached or [])]
+
+
 async def efforts_for(
     model: Optional[str],
     *,

@@ -23,6 +23,10 @@ import time
 from typing import Literal, Optional
 from uuid import uuid4
 
+from cc_remote.wrapper.codex_control_surface import (
+    codex_remote_control_enabled,
+)
+
 
 _SCHEMA_VERSION = 2
 _FILENAME = "codex-daemon-restart.json"
@@ -216,6 +220,28 @@ def _worker_lock_path(path: Path) -> Path:
     return path.with_name(f".{path.name}.worker.lock")
 
 
+def acquire_daemon_restart_guard(restart_path: str | Path) -> int:
+    """Exclude an auth-hook daemon restart while a handoff stops the daemon."""
+    path = _worker_lock_path(Path(restart_path))
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def release_daemon_restart_guard(fd: int) -> None:
+    """Release a descriptor returned by :func:`acquire_daemon_restart_guard`."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def _publish_if_current(
     path: Path,
     *,
@@ -310,6 +336,14 @@ def restart_managed_daemon(
         )
     try:
         with _exclusive_lock(_worker_lock_path(path)):
+            if not codex_remote_control_enabled(state_dir):
+                _publish_if_current(path, epoch=epoch, phase="ready")
+                return subprocess.CompletedProcess(
+                    args=[_codex_binary(codex_bin)],
+                    returncode=0,
+                    stdout="",
+                    stderr="",
+                )
             result = _run_official_restart(
                 _codex_binary(codex_bin),
                 timeout=restart_timeout,
@@ -352,6 +386,9 @@ def _scheduled_worker(
     )
     path = restart_state_path(state_dir, profile_id=profile_id)
     with _exclusive_lock(_worker_lock_path(path)):
+        if not codex_remote_control_enabled(state_dir):
+            _publish_if_current(path, epoch=epoch, phase="ready")
+            return 0
         current = read_restart_state(path)
         if (
             current is None
@@ -364,6 +401,9 @@ def _scheduled_worker(
             return 124
         if drain_grace > 0:
             time.sleep(drain_grace)
+        if not codex_remote_control_enabled(state_dir):
+            _publish_if_current(path, epoch=epoch, phase="ready")
+            return 0
         current = read_restart_state(path)
         if (
             current is None
@@ -525,6 +565,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 file=sys.stderr,
             )
             return 1
+    if not codex_remote_control_enabled(args.state_dir):
+        print("Codex Code 当前由 Desktop 接管，已跳过 Remote daemon 重启。")
+        return 0
     if args.detach:
         try:
             schedule_managed_daemon_restart(

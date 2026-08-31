@@ -4,6 +4,11 @@
 
 ## 未发布
 
+- Wrapper、Relay 与 Web 的协同 gate 升级到 protocol v36，并为 Codex Code
+  新增机器级 Web/Desktop 控制权开关。交给 Desktop 前会释放所有空闲的 Remote
+  Code 连接并停止官方共享 daemon；切回 Web 时会严格等待 Desktop 主进程及其私有
+  app-server 全部退出。Desktop 接管期间仍可只读查看本地会话目录和 rollout 历史，
+  但 Code 变更会被拒绝；Claude 与 Codex Work 不受影响。
 - Wrapper、Relay 与 Web 的协同 gate 升级到 protocol v35。Codex app-server 的
   精确终态与通过源文件校验的 rollout 终态现在独立于 History 正文投影下发；数百
   MiB 的 rollout 即使仍在补建内容索引，也不会让已经完成的回合继续转圈。终态事实

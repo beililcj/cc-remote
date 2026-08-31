@@ -40,6 +40,8 @@ interface Props {
   onDelete: (id: string) => void;
   onForkWorktree: (session: SessionInfo) => void;
   onMigrate: (session: SessionInfo) => void;
+  mutationLocked?: boolean;
+  mutationLockMessage?: string;
 }
 
 function basename(cwd?: string | null): string {
@@ -68,7 +70,8 @@ export function SessionsSidebar({ open, engine, space,
   profileScopeKey, codexProfiles = [], defaultCodexProfileId,
   onSpaceChange, sessions, liveStates,
   completionBadges, activeSessionId, onSelect, onNew, onNewInDir, onClose,
-  onRename, onArchive, onPin, onDelete, onForkWorktree, onMigrate }: Props) {
+  onRename, onArchive, onPin, onDelete, onForkWorktree, onMigrate,
+  mutationLocked = false, mutationLockMessage }: Props) {
   const [q, setQ] = useState("");
   const [menuCardId, setMenuCardId] = useState<string | null>(null);
   const [lifting, setLifting] = useState(false);
@@ -137,27 +140,34 @@ export function SessionsSidebar({ open, engine, space,
 
   const toggleGroup = (key: string) => setCollapsed((c) => ({ ...c, [key]: !c[key] }));
   const commitRename = (value = renaming?.value ?? "") => {
-    if (renaming && value.trim()) onRename(renaming.id, value.trim());
+    if (!mutationLocked && renaming && value.trim()) {
+      onRename(renaming.id, value.trim());
+    }
     setRenaming(null);
   };
   const renameIme = useImeSubmit<HTMLInputElement>(commitRename);
   const startRename = (s: SessionInfo) => {
+    if (mutationLocked) return;
     setRenaming({ id: s.session_id, value: s.summary || s.first_prompt || "" });
     setMenuCardId(null); setLifting(false);
   };
   const doArchive = (s: SessionInfo, archived: boolean) => {
+    if (mutationLocked) return;
     onArchive(s.session_id, archived);
     setMenuCardId(null); setLifting(false);
   };
   const doPin = (s: SessionInfo) => {
+    if (mutationLocked) return;
     onPin(s, !s.pinned);
     setMenuCardId(null); setLifting(false);
   };
   const doForkWorktree = (s: SessionInfo) => {
+    if (mutationLocked) return;
     onForkWorktree(s);
     setMenuCardId(null); setLifting(false);
   };
   const doMigrate = (s: SessionInfo) => {
+    if (mutationLocked) return;
     onMigrate(s);
     setMenuCardId(null); setLifting(false);
   };
@@ -168,6 +178,7 @@ export function SessionsSidebar({ open, engine, space,
     window.setTimeout(() => setCopiedId(null), 1200);
   };
   const doDelete = (s: SessionInfo) => {
+    if (mutationLocked) return;
     onDelete(s.session_id);
     setMenuCardId(null); setLifting(false);
   };
@@ -175,6 +186,13 @@ export function SessionsSidebar({ open, engine, space,
 
   // reset menu/lift state when the sidebar closes (so it doesn't linger into the next open)
   useEffect(() => { if (!open) { setMenuCardId(null); setLifting(false); } }, [open]);
+
+  useEffect(() => {
+    if (!mutationLocked) return;
+    setRenaming(null);
+    setMenuCardId(null);
+    setLifting(false);
+  }, [mutationLocked]);
 
   useEffect(() => {
     if (!showCodexProfileManagement
@@ -284,6 +302,9 @@ export function SessionsSidebar({ open, engine, space,
     const forkBlocked = isWorktreeForkBlockedByState(st);
     const migrationBlocked = isSessionMigrationBlockedByState(st);
     const profilePresentation = profilePresentationFor(s);
+    const lockedTitle = mutationLocked
+      ? mutationLockMessage || "当前界面为只读"
+      : undefined;
     return (
       <div
         key={s.session_id}
@@ -330,33 +351,45 @@ export function SessionsSidebar({ open, engine, space,
         {isMenu && (
           <div className="card-menu" onClick={(e) => e.stopPropagation()}>
             {capabilities.rename && (
-              <button onClick={() => startRename(s)}><Icon name="edit" size={15} />重命名</button>
+              <button onClick={() => startRename(s)} disabled={mutationLocked}
+                title={lockedTitle}><Icon name="edit" size={15} />重命名</button>
             )}
-            <button onClick={() => doPin(s)}>
+            <button onClick={() => doPin(s)} disabled={mutationLocked}
+              title={lockedTitle}>
               <Icon name="pin" size={15} />{s.pinned ? "取消置顶" : "置顶"}
             </button>
             {space === "code" && capabilities.forkWorktree && (
-              <button onClick={() => doForkWorktree(s)} disabled={forkBlocked}
-                title={forkBlocked ? "请等待当前任务结束" : "从当前 Git HEAD 创建新工作树"}>
+              <button onClick={() => doForkWorktree(s)}
+                disabled={mutationLocked || forkBlocked}
+                title={lockedTitle ?? (forkBlocked
+                  ? "请等待当前任务结束" : "从当前 Git HEAD 创建新工作树")}>
                 <Icon name="branch" size={15} />派生到新工作树…
               </button>
             )}
             {space === "code" && capabilities.migrate && (
-              <button onClick={() => doMigrate(s)} disabled={migrationBlocked}
-                title={migrationBlocked
+              <button onClick={() => doMigrate(s)}
+                disabled={mutationLocked || migrationBlocked}
+                title={lockedTitle ?? (migrationBlocked
                   ? "请等待当前任务结束"
-                  : "保留对话历史并在另一目录继续"}>
+                  : "保留对话历史并在另一目录继续")}>
                 <Icon name="folder-open" size={15} />迁移到目录…
               </button>
             )}
             <button onClick={() => doCopyId(s)}><Icon name={copiedId === s.session_id ? "check" : "copy"} size={15} />{copiedId === s.session_id ? "已复制" : "复制 session ID"}</button>
             {capabilities.archive && (isArchived ? (
-              <button onClick={() => doArchive(s, false)}><Icon name="archive" size={15} />取消归档</button>
+              <button onClick={() => doArchive(s, false)}
+                disabled={mutationLocked} title={lockedTitle}>
+                <Icon name="archive" size={15} />取消归档
+              </button>
             ) : (
-              <button onClick={() => doArchive(s, true)}><Icon name="archive" size={15} />归档</button>
+              <button onClick={() => doArchive(s, true)}
+                disabled={mutationLocked} title={lockedTitle}>
+                <Icon name="archive" size={15} />归档
+              </button>
             ))}
             {capabilities.delete && (
-              <button className="danger" onClick={() => doDelete(s)}>
+              <button className="danger" onClick={() => doDelete(s)}
+                disabled={mutationLocked} title={lockedTitle}>
                 <Icon name="trash" size={15} />{space === "work" ? "删除工作" : "删除会话"}
               </button>
             )}
@@ -396,7 +429,11 @@ export function SessionsSidebar({ open, engine, space,
           </button>
           {canAdd && (
             <button className="sgroup-add" title={`在 ${title} 新建会话`} aria-label="在此目录新建会话"
-              onClick={(e) => { e.stopPropagation(); onNewInDir(key); }}>
+              disabled={mutationLocked}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!mutationLocked) onNewInDir(key);
+              }}>
               <Icon name="plus" size={14} />
             </button>
           )}
@@ -483,11 +520,14 @@ export function SessionsSidebar({ open, engine, space,
             <div className={"s-lift-scrim" + (lifting ? " show" : "")} onClick={closeMenu} />
           </div>
           <div className="s-foot">
-            <button className="newbtn" onClick={() => onNew(
-              newWorkProfileForSidebarFilter(
-                engine, space, codexProfileFilter,
-              ),
-            )}><Icon name="plus" size={19} />{space === "work" ? "新工作" : "新会话"}</button>
+            <button className="newbtn" disabled={mutationLocked}
+              title={mutationLocked ? mutationLockMessage : undefined}
+              onClick={() => {
+                if (mutationLocked) return;
+                onNew(newWorkProfileForSidebarFilter(
+                  engine, space, codexProfileFilter,
+                ));
+              }}><Icon name="plus" size={19} />{space === "work" ? "新工作" : "新会话"}</button>
           </div>
         </div>
       </aside>

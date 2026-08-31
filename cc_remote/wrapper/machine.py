@@ -86,7 +86,9 @@ from cc_remote.codex_profiles import (
 )
 from cc_remote.codex_daemon_restart import (
     CodexDaemonRestartState,
+    acquire_daemon_restart_guard,
     read_restart_state,
+    release_daemon_restart_guard,
     restart_state_is_stale,
     restart_state_path,
 )
@@ -109,7 +111,7 @@ from cc_remote.protocol import (
     ConversationTurn, CodexTerminalFence, History, TurnDetail, HistoryImage,
     HistoryInvalidated, ArtifactInvalidated, AskUser, AskUserClosed,
     GoalState, CompletionState, ReplayStart, ReplayEnd, Snapshot, StateEvent,
-    State, TakeoverState, SessionControl,
+    State, TakeoverState, CodexControlSurfaceState, SessionControl,
     UserMsg, TurnSteered,
     ToolUse, ToolResult, ProcessEvent, TurnPlan, TurnBinding, TurnEnd,
     TurnNotificationContext,
@@ -157,6 +159,12 @@ from cc_remote.wrapper.codex_daemon import (
     CodexDaemonManager,
     CodexProfileDaemonUnavailable,
 )
+from cc_remote.wrapper.codex_control_surface import (
+    CodexControlSurfaceSnapshot,
+    CodexControlSurfaceStore,
+    CodexControlSurfaceStoreError,
+)
+from cc_remote.wrapper.codex_runtime import codex_env, resolve_codex_bin
 from cc_remote.claude_broker import BrokerClient, BrokerClientError
 from cc_remote.wrapper.claude_broker_handle import ClaudeBrokerHandle
 from cc_remote.wrapper.claude_broker_history import (
@@ -245,13 +253,15 @@ from cc_remote.wrapper.codex_history import (
 )
 from cc_remote.wrapper.codex_sessions import (
     CODEX_EXACT_CATALOG_MAX_IDS,
-    list_codex_sessions, codex_exact_catalog_rows, codex_session_cwd,
-    codex_rollout_path, codex_model, codex_effort, codex_session_settings,
+    list_codex_sessions, list_codex_sessions_local,
+    codex_exact_catalog_rows, codex_session_cwd, codex_rollout_path,
+    codex_model, codex_effort, codex_session_settings,
     codex_session_presence, codex_current_provider,
     codex_thread_catalog_row,
 )
 from cc_remote.wrapper.codex_models import (
     MODEL_DEFAULT_EFFORT,
+    cached_codex_catalog,
     clamp_effort,
     codex_catalog,
     default_effort_for,
@@ -294,6 +304,7 @@ from cc_remote.wrapper.claude_external import (
 )
 from cc_remote.wrapper.codex_external import (
     CodexTuiLogTracker, HolderScan, RolloutTerminalMarker,
+    codex_desktop_processes,
     codex_app_server_client_socket,
     parse_turn_markers,
     writable_rollout_holders,
@@ -1202,6 +1213,36 @@ class _SpawnFailure(Exception):
         self.message = message
 
 
+class _ReentrantAsyncLock:
+    """Task-reentrant lock for nested Codex control-plane handlers."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task | None = None
+        self._depth = 0
+
+    async def __aenter__(self):
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("Codex control lock requires an asyncio task")
+        if self._owner is task:
+            self._depth += 1
+            return self
+        await self._lock.acquire()
+        self._owner = task
+        self._depth = 1
+        return self
+
+    async def __aexit__(self, _exc_type, _exc, _traceback) -> None:
+        task = asyncio.current_task()
+        if task is None or self._owner is not task or self._depth <= 0:
+            raise RuntimeError("Codex control lock released by a non-owner")
+        self._depth -= 1
+        if self._depth == 0:
+            self._owner = None
+            self._lock.release()
+
+
 class _UnsupportedCodexModel(ValueError):
     """An explicit model is absent from the selected account's catalog."""
 
@@ -1576,6 +1617,8 @@ class WrapperMachine:
         }
         self._codex_daemon = self._codex_daemons[
             self._codex_profiles.default.id]
+        self._codex_control_surface = CodexControlSurfaceStore(cfg.state_dir)
+        self._codex_control_surface_lock = _ReentrantAsyncLock()
         default_restart_path = restart_state_path(cfg.state_dir)
         self._codex_daemon_restart_paths = {
             profile.id: restart_state_path(
@@ -2208,20 +2251,221 @@ class WrapperMachine:
         profile_id = profile.id if isinstance(profile, CodexProfile) else profile
         return self._codex_daemons[profile_id]
 
+    def _codex_control_snapshot(self) -> CodexControlSurfaceSnapshot:
+        return self._codex_control_surface.snapshot()
+
+    def _codex_remote_enabled(self) -> bool:
+        return self._codex_control_snapshot().remote_enabled
+
+    async def _codex_desktop_command_error(
+        self,
+        cmd,
+        action: str,
+        *,
+        sid: str | None = None,
+    ) -> Error:
+        error = Error(
+            code=ERR_BUSY,
+            message=(
+                "Codex Code 当前由 Desktop 接管；"
+                f"请先在顶部切回网页控制，再{action}。"
+            ),
+            request_id=(
+                getattr(cmd, "cmd_id", None)
+                or getattr(cmd, "request_id", None)
+            ),
+            sid=sid or getattr(cmd, "session_id", None),
+            to=getattr(cmd, "client_id", None),
+        )
+        await self.transport.send(error)
+        return error
+
+    @staticmethod
+    def _codex_control_event(
+        snapshot: CodexControlSurfaceSnapshot,
+        *,
+        to: Optional[str] = None,
+        route_id: Optional[str] = None,
+    ) -> CodexControlSurfaceState:
+        return CodexControlSurfaceState(
+            state=snapshot.state,
+            active=snapshot.active,
+            target=snapshot.target,
+            revision=snapshot.revision,
+            reason=snapshot.reason,
+            to=to,
+            route_id=route_id,
+        )
+
+    async def _publish_codex_control_surface(
+        self,
+        snapshot: CodexControlSurfaceSnapshot,
+        *,
+        to: Optional[str] = None,
+        route_id: Optional[str] = None,
+    ) -> CodexControlSurfaceState:
+        event = self._codex_control_event(
+            snapshot, to=to, route_id=route_id)
+        await self.transport.send(event)
+        return event
+
+    async def _stop_codex_code_daemons(self) -> tuple[bool, str | None]:
+        try:
+            codex_bin = await asyncio.to_thread(resolve_codex_bin)
+        except Exception as exc:
+            return False, f"无法定位 Codex CLI：{type(exc).__name__}"
+
+        async def stop(profile: CodexProfile) -> tuple[str, bool]:
+            home = self._codex_home(profile)
+            guards: list[int] = []
+            stopped = False
+            try:
+                for path in sorted(
+                    self._codex_restart_paths_for_profile(profile),
+                    key=str,
+                ):
+                    guards.append(await asyncio.to_thread(
+                        acquire_daemon_restart_guard, path))
+                env = codex_env(codex_bin, home)
+                stopped = await self._codex_daemon_for_profile(profile).stop(
+                    codex_bin, env)
+            except Exception:
+                log.exception(
+                    "Codex profile daemon stop failed",
+                    profile_id=profile.id,
+                )
+            finally:
+                for guard in reversed(guards):
+                    try:
+                        await asyncio.to_thread(
+                            release_daemon_restart_guard, guard)
+                    except Exception:
+                        stopped = False
+                        log.exception(
+                            "Codex daemon restart guard release failed",
+                            profile_id=profile.id,
+                        )
+            return profile.label, stopped
+
+        results = await asyncio.gather(*(
+            stop(profile) for profile in self._codex_profiles
+        ))
+        failed = [label for label, stopped in results if not stopped]
+        if failed:
+            return False, "以下 Codex 账号后台未能停止：" + "、".join(failed)
+        return True, None
+
+    def _codex_desktop_release_blocker(self) -> str | None:
+        busy = [
+            self._ctx_wire_sid(ctx) or ctx.key
+            for ctx in self.sessions.values()
+            if (
+                ctx.engine == "codex"
+                and ctx.space == "code"
+                and self._session_delete_busy(ctx)
+            )
+        ]
+        if busy:
+            return "仍有 Codex Code 任务运行，请等待完成或先停止任务。"
+        try:
+            leases = self._codex_turn_leases.list()
+        except Exception:
+            return "无法确认 Codex 后台任务归属，未释放控制权。"
+        if leases:
+            return "仍有 cc-remote 接管的 Codex 后台任务，请等待完成。"
+        if any(not task.done() for task in self._codex_fork_tasks.values()):
+            return "仍有 Codex 会话派生结果正在核对，请稍后重试。"
+        return None
+
+    async def _release_codex_code_contexts(self) -> tuple[bool, str | None]:
+        contexts = [
+            ctx for ctx in list(self.sessions.values())
+            if ctx.engine == "codex" and ctx.space == "code"
+        ]
+        failures: list[str] = []
+        for ctx in contexts:
+            key = ctx.key
+            tasks = {
+                task for task in (
+                    ctx.turn_task,
+                    ctx.codex_spontaneous_task,
+                    ctx.queued_query_drain_task,
+                )
+                if task is not None and not task.done()
+            }
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            ctx.queued_query_drain_task = None
+            disconnected = False
+            try:
+                await ctx.sdk.disconnect()
+                disconnected = True
+            except Exception:
+                failures.append(self._ctx_wire_sid(ctx) or key)
+                log.exception(
+                    "Codex Code context release failed",
+                    session_id=self._ctx_wire_sid(ctx) or key,
+                )
+            finally:
+                await self._cleanup_codex_steer_attachments(ctx)
+            if disconnected:
+                if self.sessions.get(key) is ctx:
+                    self.sessions.pop(key, None)
+                if self.focused_sid == key:
+                    self.focused_sid = None
+                self._purge_preview_image_snapshots(
+                    ctx.preview_snapshot_token)
+        if failures:
+            return False, "部分 Codex Code 连接未能释放，请重试。"
+        return True, None
+
+    async def _reconcile_codex_control_surface(self) -> None:
+        """Finish fail-closed Desktop handoff after a wrapper restart."""
+        snapshot = self._codex_control_snapshot()
+        if snapshot.remote_enabled:
+            return
+        stopped, reason = await self._stop_codex_code_daemons()
+        try:
+            if stopped and snapshot.state == "acquiring":
+                snapshot = self._codex_control_surface.block(
+                    "上次切回网页控制时中断；请确认 Desktop 已退出后重试。",
+                    target="remote",
+                )
+            elif stopped and (
+                snapshot.state == "releasing"
+                or snapshot.target == "desktop"
+            ):
+                snapshot = self._codex_control_surface.ready("desktop")
+            elif not stopped:
+                snapshot = self._codex_control_surface.block(
+                    reason or "Codex 共享后台未能停止。",
+                    target=snapshot.target or "desktop",
+                )
+        except CodexControlSurfaceStoreError:
+            log.exception("Codex control-surface recovery could not persist")
+        await self._publish_codex_control_surface(snapshot)
+
     def _codex_restart_path_for_ctx(self, ctx: SessionContext) -> Path:
         return self._codex_daemon_restart_paths[
             self._codex_profile_for_ctx(ctx).id]
 
-    def _codex_restart_paths_for_ctx(
-        self, ctx: SessionContext,
+    def _codex_restart_paths_for_profile(
+        self, profile: CodexProfile,
     ) -> tuple[Path, ...]:
         if not self._codex_profiles_explicit:
             return (self._codex_legacy_daemon_restart_path,)
-        profile_id = self._codex_profile_for_ctx(ctx).id
-        paths = (self._codex_restart_path_for_ctx(ctx),)
-        if profile_id == self._codex_legacy_restart_profile_id:
+        paths = (self._codex_daemon_restart_paths[profile.id],)
+        if profile.id == self._codex_legacy_restart_profile_id:
             paths += (self._codex_legacy_daemon_restart_path,)
         return paths
+
+    def _codex_restart_paths_for_ctx(
+        self, ctx: SessionContext,
+    ) -> tuple[Path, ...]:
+        return self._codex_restart_paths_for_profile(
+            self._codex_profile_for_ctx(ctx))
 
     @staticmethod
     def _read_codex_restart_paths(
@@ -5462,6 +5706,7 @@ class WrapperMachine:
         # `new_session(engine="codex")` command.
         await self.transport.start()
         try:
+            await self._reconcile_codex_control_surface()
             bootstrap_sid = (
                 self.cfg.resume_session_id
                 or load_session_id(self.cfg.state_dir, self.cfg.cc_cwd)
@@ -5470,7 +5715,8 @@ class WrapperMachine:
             # creating an idle bootstrap resident. Recover every durable lease
             # first; recovery may temporarily exceed the normal resident cap
             # because those native turns are already consuming daemon capacity.
-            await self._restore_codex_owned_turns()
+            if self._codex_remote_enabled():
+                await self._restore_codex_owned_turns()
             ctx = (
                 self._ctx_by_sid(bootstrap_sid)
                 if bootstrap_sid else None
@@ -8007,6 +8253,11 @@ class WrapperMachine:
         # sids it already knows and receives only seq > cursor from those rings.
         # This restores live tail loss without reviving the old all-session replay
         # flood. A concurrent turn may re-key sessions across the awaits below.
+        await self._publish_codex_control_surface(
+            self._codex_control_snapshot(),
+            to=getattr(cmd, "client_id", None),
+            route_id=getattr(cmd, "route_id", None),
+        )
         supplied_cursors = getattr(cmd, "cursors", None)
         cursors = dict(supplied_cursors) if isinstance(supplied_cursors, dict) else {}
         supplied_generations = getattr(cmd, "generations", None)
@@ -11254,6 +11505,32 @@ class WrapperMachine:
             history.authoritative = False
         return history
 
+    async def _build_controlled_official_codex_history(
+        self,
+        sid: str,
+        *,
+        before: str | None,
+        limit: int | None,
+    ) -> History:
+        """Run an official history RPC only while Remote owns Codex Code."""
+        async with self._codex_control_surface_lock:
+            if not self._codex_remote_enabled():
+                raise CodexHistoryUnsupported(
+                    "Desktop ownership requires rollout history")
+            return await self._build_official_codex_history(
+                sid, before=before, limit=limit)
+
+    async def _controlled_codex_turn_events(
+        self, sid: str, visible_turn_id: str,
+    ) -> list[dict]:
+        """Read official turn detail without racing a Desktop handoff."""
+        async with self._codex_control_surface_lock:
+            if not self._codex_remote_enabled():
+                raise CodexHistoryUnsupported(
+                    "Desktop ownership requires rollout detail")
+            return await self._codex_history.turn_events(
+                sid, visible_turn_id)
+
     async def _build_requested_history(
         self,
         sid: str,
@@ -11307,7 +11584,7 @@ class WrapperMachine:
                 )
                 return await with_terminal_snapshot(history)
             try:
-                history = await self._build_official_codex_history(
+                history = await self._build_controlled_official_codex_history(
                     sid, before=before, limit=limit)
                 if (
                     before is None
@@ -11803,7 +12080,7 @@ class WrapperMachine:
             fallback = None
             fallback_required = False
             try:
-                rows = await self._codex_history.turn_events(
+                rows = await self._controlled_codex_turn_events(
                     sid, cmd.turn_id)
                 detail_source = getattr(
                     self._codex_history, "turn_detail_source", None)
@@ -12139,7 +12416,7 @@ class WrapperMachine:
             rows = None
             if is_codex:
                 try:
-                    official_rows = await self._codex_history.turn_events(
+                    official_rows = await self._controlled_codex_turn_events(
                         sid, cmd.turn_id)
                     rows = await self._supplement_codex_history_image_views(
                         sid,
@@ -12252,7 +12529,137 @@ class WrapperMachine:
             )
             return await send(error="历史图片读取失败，请重试")
 
+    async def _handle_set_codex_control_surface(self, cmd):
+        """Atomically hand every Codex Code session to Web or Desktop."""
+        target = cmd.target
+        client_id = getattr(cmd, "client_id", None)
+        request_id = getattr(cmd, "cmd_id", None)
+        async with self._codex_control_surface_lock:
+            current = self._codex_control_snapshot()
+            if (
+                (target == "remote" and current.remote_enabled)
+                or (
+                    target == "desktop"
+                    and current.active == "desktop"
+                    and current.state == "desktop"
+                )
+            ):
+                return await self._publish_codex_control_surface(current)
+
+            if target == "desktop":
+                blocker = self._codex_desktop_release_blocker()
+                if blocker is not None:
+                    blocked = CodexControlSurfaceSnapshot(
+                        active=current.active,
+                        # Nothing has been released yet. Keep Remote writable
+                        # so the user can stop the task that blocked handoff.
+                        state=current.state,
+                        target=current.target,
+                        revision=current.revision,
+                        reason=blocker,
+                    )
+                    state_event = await self._publish_codex_control_surface(
+                        blocked)
+                    error = Error(
+                        code=ERR_BUSY,
+                        message=blocker,
+                        request_id=request_id,
+                        to=client_id,
+                    )
+                    await self.transport.send(error)
+                    return error, state_event
+
+            try:
+                transition = self._codex_control_surface.begin(target)
+            except CodexControlSurfaceStoreError:
+                log.exception("Codex control-surface transition could not begin")
+                error = Error(
+                    code=ERR_INTERNAL,
+                    message="Codex 控制权状态无法保存，未执行切换。",
+                    request_id=request_id,
+                    to=client_id,
+                )
+                await self.transport.send(error)
+                return error
+            await self._publish_codex_control_surface(transition)
+
+            if target == "desktop":
+                contexts_released, context_reason = (
+                    await self._release_codex_code_contexts())
+                daemons_stopped, daemon_reason = (
+                    await self._stop_codex_code_daemons())
+                released = contexts_released and daemons_stopped
+                reason = context_reason or daemon_reason
+                try:
+                    finished = (
+                        self._codex_control_surface.ready("desktop")
+                        if released else self._codex_control_surface.block(
+                            reason or "Codex Code 控制权释放未完成。",
+                            target="desktop",
+                        )
+                    )
+                except CodexControlSurfaceStoreError:
+                    log.exception(
+                        "Codex Desktop handoff outcome could not persist")
+                    error = Error(
+                        code=ERR_INTERNAL,
+                        message="控制权已开始释放，但结果无法保存；请重启 cc-remote。",
+                        request_id=request_id,
+                        to=client_id,
+                    )
+                    await self.transport.send(error)
+                    return error
+            else:
+                scan = await asyncio.to_thread(
+                    codex_desktop_processes,
+                    self._codex_own_processes(),
+                )
+                if not scan.complete:
+                    reason = "无法完整确认 Codex Desktop 状态，未启用网页控制。"
+                elif scan.processes:
+                    reason = "Codex Desktop 仍在运行；请完全退出 Desktop 后重试。"
+                else:
+                    reason = None
+                try:
+                    finished = (
+                        self._codex_control_surface.ready("remote")
+                        if reason is None else self._codex_control_surface.block(
+                            reason, target="remote")
+                    )
+                except CodexControlSurfaceStoreError:
+                    log.exception("Codex Remote handoff outcome could not persist")
+                    error = Error(
+                        code=ERR_INTERNAL,
+                        message="Codex 控制权状态无法保存，网页控制保持关闭。",
+                        request_id=request_id,
+                        to=client_id,
+                    )
+                    await self.transport.send(error)
+                    return error
+
+            state_event = await self._publish_codex_control_surface(finished)
+            if finished.state == "blocked":
+                error = Error(
+                    code=ERR_BUSY,
+                    message=finished.reason or "Codex 控制权切换未完成。",
+                    request_id=request_id,
+                    to=client_id,
+                )
+                await self.transport.send(error)
+                return error, state_event
+            return state_event
+
     async def _handle_takeover(self, cmd):
+        ctx = self._ctx_for(getattr(cmd, "sid", None))
+        if ctx is not None and ctx.engine == "codex" and ctx.space == "code":
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "接管会话", sid=ctx.key)
+                return await self._handle_takeover_unlocked(cmd)
+        return await self._handle_takeover_unlocked(cmd)
+
+    async def _handle_takeover_unlocked(self, cmd):
         """Explicitly transfer a read-only terminal session back to Remote.
 
         Codex can attribute terminal turns and capture an idle process identity.
@@ -12480,6 +12887,20 @@ class WrapperMachine:
             await self._emit_to_sid(sid, error)
             return error
         if getattr(cmd, "delivery", "immediate") != "immediate":
+            if ctx.engine == "codex" and ctx.space == "code":
+                async with self._codex_control_surface_lock:
+                    if not self._codex_remote_enabled():
+                        error = Error(
+                            code=ERR_BUSY,
+                            message=(
+                                "Codex Code 当前由 Desktop 接管；"
+                                "请先在顶部切回网页控制。"
+                            ),
+                            msg_id=getattr(cmd, "msg_id", None),
+                        )
+                        await self._emit(ctx, error)
+                        return error
+                    return await self._enqueue_deferred_query(ctx, cmd)
             return await self._enqueue_deferred_query(ctx, cmd)
         async with ctx.query_lock:
             if not self._is_resident_context(ctx):
@@ -12487,6 +12908,30 @@ class WrapperMachine:
             return await self._handle_immediate_query(ctx, cmd)
 
     async def _handle_immediate_query(self, ctx: SessionContext, cmd):
+        if ctx.engine == "codex" and ctx.space == "code":
+            # A launch which already claimed the session can answer Busy
+            # without waiting behind its control-plane admission lock. It will
+            # not touch app-server, and the running state itself blocks handoff.
+            if ctx.state != "idle":
+                return await self._handle_immediate_query_unlocked(ctx, cmd)
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    error = Error(
+                        code=ERR_BUSY,
+                        message=(
+                            "Codex Code 当前由 Desktop 接管；"
+                            "请先在顶部切回网页控制。"
+                        ),
+                        msg_id=getattr(cmd, "msg_id", None),
+                    )
+                    await self._emit(ctx, error)
+                    return error
+                return await self._handle_immediate_query_unlocked(ctx, cmd)
+        return await self._handle_immediate_query_unlocked(ctx, cmd)
+
+    async def _handle_immediate_query_unlocked(
+        self, ctx: SessionContext, cmd,
+    ):
         if ctx.state != "idle":
             error = Error(
                 code=ERR_BUSY, message="该会话正忙,先 interrupt",
@@ -13278,6 +13723,15 @@ class WrapperMachine:
         )
 
     async def _handle_get_models(self, cmd) -> None:
+        if (
+            (getattr(cmd, "engine", None) or "cc") == "codex"
+            and getattr(cmd, "space", "code") == "code"
+        ):
+            async with self._codex_control_surface_lock:
+                return await self._handle_get_models_unlocked(cmd)
+        return await self._handle_get_models_unlocked(cmd)
+
+    async def _handle_get_models_unlocked(self, cmd) -> None:
         """Answer with the engine's catalog and effective new-session defaults.
 
         Codex exposes its catalog through app-server. Claude has no side-effect-
@@ -13302,12 +13756,22 @@ class WrapperMachine:
                 await self.transport.send(error)
                 return error
             codex_home = self._codex_home(codex_profile)
-        models = (
-            await codex_catalog()
-            if engine == "codex" and codex_home is None
-            else await codex_catalog(codex_home=codex_home)
-            if engine == "codex" else []
-        )
+        if (
+            engine == "codex"
+            and getattr(cmd, "space", "code") == "code"
+            and not self._codex_remote_enabled()
+        ):
+            # The web has a static presentation fallback. Serving only an
+            # already-known catalog keeps Desktop ownership read-only without
+            # starting codex app-server --stdio for a cosmetic refresh.
+            models = cached_codex_catalog(codex_home=codex_home)
+        else:
+            models = (
+                await codex_catalog()
+                if engine == "codex" and codex_home is None
+                else await codex_catalog(codex_home=codex_home)
+                if engine == "codex" else []
+            )
         default_model = None
         default_effort = None
         defaults_cwd = None
@@ -13371,6 +13835,15 @@ class WrapperMachine:
         return msg
 
     async def _handle_get_engine_capabilities(self, cmd):
+        if (
+            getattr(cmd, "engine", None) == "codex"
+            and getattr(cmd, "space", "code") == "code"
+        ):
+            async with self._codex_control_surface_lock:
+                return await self._handle_get_engine_capabilities_unlocked(cmd)
+        return await self._handle_get_engine_capabilities_unlocked(cmd)
+
+    async def _handle_get_engine_capabilities_unlocked(self, cmd):
         engine = cmd.engine
         space = getattr(cmd, "space", "code")
         try:
@@ -13406,15 +13879,24 @@ class WrapperMachine:
                 self._codex_home(codex_profile)
                 if codex_profile is not None else None
             )
-            discover_kwargs = {
-                "skills_only": getattr(cmd, "skills_only", False),
-            }
-            if codex_home is not None:
-                discover_kwargs["codex_home"] = codex_home
-            items, errors, notes = await engine_capabilities(
-                engine, target_cwd, space, self.cfg.claude_bin,
-                **discover_kwargs,
-            )
+            if (
+                engine == "codex"
+                and space == "code"
+                and not self._codex_remote_enabled()
+            ):
+                items, errors, notes = [], [], [
+                    "Desktop 正在接管 Codex；切回网页控制后可读取扩展能力。"
+                ]
+            else:
+                discover_kwargs = {
+                    "skills_only": getattr(cmd, "skills_only", False),
+                }
+                if codex_home is not None:
+                    discover_kwargs["codex_home"] = codex_home
+                items, errors, notes = await engine_capabilities(
+                    engine, target_cwd, space, self.cfg.claude_bin,
+                    **discover_kwargs,
+                )
         except Exception:
             log.exception(
                 "engine capability discovery failed", engine=engine, space=space
@@ -13480,6 +13962,28 @@ class WrapperMachine:
         return error
 
     async def _handle_manage_engine_plugin(self, cmd):
+        if (
+            getattr(cmd, "engine", None) == "codex"
+            and getattr(cmd, "space", "code") == "code"
+        ):
+            async with self._codex_control_surface_lock:
+                return await self._handle_manage_engine_plugin_unlocked(cmd)
+        return await self._handle_manage_engine_plugin_unlocked(cmd)
+
+    async def _handle_manage_engine_plugin_unlocked(self, cmd):
+        if (
+            cmd.engine == "codex"
+            and getattr(cmd, "space", "code") == "code"
+            and not self._codex_remote_enabled()
+        ):
+            error = Error(
+                code=ERR_BUSY,
+                message="Codex 当前由 Desktop 接管；扩展设置未更改。",
+                request_id=getattr(cmd, "cmd_id", None),
+                to=getattr(cmd, "client_id", None),
+            )
+            await self.transport.send(error)
+            return error
         try:
             codex_profile = self._engine_capability_profile(cmd)
             target_cwd = self._engine_capability_cwd(cmd, codex_profile)
@@ -13506,11 +14010,33 @@ class WrapperMachine:
                         action=cmd.action, plugin_id=cmd.plugin_id,
                         error_type=type(exc).__name__)
             error = await self._send_capability_mutation_error(cmd, exc)
-            await self._handle_get_engine_capabilities(cmd)
+            await self._handle_get_engine_capabilities_unlocked(cmd)
             return error
-        return await self._handle_get_engine_capabilities(cmd)
+        return await self._handle_get_engine_capabilities_unlocked(cmd)
 
     async def _handle_manage_engine_skill(self, cmd):
+        if (
+            getattr(cmd, "engine", None) == "codex"
+            and getattr(cmd, "space", "code") == "code"
+        ):
+            async with self._codex_control_surface_lock:
+                return await self._handle_manage_engine_skill_unlocked(cmd)
+        return await self._handle_manage_engine_skill_unlocked(cmd)
+
+    async def _handle_manage_engine_skill_unlocked(self, cmd):
+        if (
+            cmd.engine == "codex"
+            and getattr(cmd, "space", "code") == "code"
+            and not self._codex_remote_enabled()
+        ):
+            error = Error(
+                code=ERR_BUSY,
+                message="Codex 当前由 Desktop 接管；技能设置未更改。",
+                request_id=getattr(cmd, "cmd_id", None),
+                to=getattr(cmd, "client_id", None),
+            )
+            await self.transport.send(error)
+            return error
         try:
             codex_profile = self._engine_capability_profile(cmd)
             codex_home = (
@@ -13538,11 +14064,33 @@ class WrapperMachine:
             logger_call("engine skill mutation failed", engine=cmd.engine,
                         action=cmd.action, error_type=type(exc).__name__)
             error = await self._send_capability_mutation_error(cmd, exc)
-            await self._handle_get_engine_capabilities(cmd)
+            await self._handle_get_engine_capabilities_unlocked(cmd)
             return error
-        return await self._handle_get_engine_capabilities(cmd)
+        return await self._handle_get_engine_capabilities_unlocked(cmd)
 
     async def _handle_manage_engine_hook(self, cmd):
+        if (
+            getattr(cmd, "engine", None) == "codex"
+            and getattr(cmd, "space", "code") == "code"
+        ):
+            async with self._codex_control_surface_lock:
+                return await self._handle_manage_engine_hook_unlocked(cmd)
+        return await self._handle_manage_engine_hook_unlocked(cmd)
+
+    async def _handle_manage_engine_hook_unlocked(self, cmd):
+        if (
+            cmd.engine == "codex"
+            and getattr(cmd, "space", "code") == "code"
+            and not self._codex_remote_enabled()
+        ):
+            error = Error(
+                code=ERR_BUSY,
+                message="Codex 当前由 Desktop 接管；Hook 设置未更改。",
+                request_id=getattr(cmd, "cmd_id", None),
+                to=getattr(cmd, "client_id", None),
+            )
+            await self.transport.send(error)
+            return error
         try:
             codex_profile = self._engine_capability_profile(cmd)
             await manage_engine_hook(
@@ -13564,9 +14112,9 @@ class WrapperMachine:
             logger_call("engine hook mutation failed", engine=cmd.engine,
                         action=cmd.action, error_type=type(exc).__name__)
             error = await self._send_capability_mutation_error(cmd, exc)
-            await self._handle_get_engine_capabilities(cmd)
+            await self._handle_get_engine_capabilities_unlocked(cmd)
             return error
-        return await self._handle_get_engine_capabilities(cmd)
+        return await self._handle_get_engine_capabilities_unlocked(cmd)
 
     @staticmethod
     def _claude_broker_control_error(action: str, exc: Exception) -> Error:
@@ -13729,6 +14277,16 @@ class WrapperMachine:
                 ctx.pending_model_ask_id = None
 
     async def _handle_set_model(self, cmd):
+        ctx = self._ctx_for(getattr(cmd, "sid", None))
+        if ctx is not None and ctx.engine == "codex" and ctx.space == "code":
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "切换模型", sid=ctx.key)
+                return await self._handle_set_model_unlocked(cmd)
+        return await self._handle_set_model_unlocked(cmd)
+
+    async def _handle_set_model_unlocked(self, cmd):
         ctx = self._ctx_for(getattr(cmd, "sid", None))
         if ctx is None:
             return await self._missing_session_error(cmd, "切换模型")
@@ -13984,6 +14542,16 @@ class WrapperMachine:
         return await self._resolve_codex_session_effort(ctx, preferred=applied)
 
     async def _handle_set_effort(self, cmd):
+        ctx = self._ctx_for(getattr(cmd, "sid", None))
+        if ctx is not None and ctx.engine == "codex" and ctx.space == "code":
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "切换思考强度", sid=ctx.key)
+                return await self._handle_set_effort_unlocked(cmd)
+        return await self._handle_set_effort_unlocked(cmd)
+
+    async def _handle_set_effort_unlocked(self, cmd):
         # cc SDK: effort is a spawn-time flag (--effort), so record it and let
         # _run_turn respawn-with-resume lazily at the next turn. A broker-owned
         # official TUI instead applies the native /effort command immediately.
@@ -14028,6 +14596,16 @@ class WrapperMachine:
         return event
 
     async def _handle_set_service_tier(self, cmd):
+        ctx = self._ctx_for(getattr(cmd, "sid", None))
+        if ctx is not None and ctx.engine == "codex" and ctx.space == "code":
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "切换服务档位", sid=ctx.key)
+                return await self._handle_set_service_tier_unlocked(cmd)
+        return await self._handle_set_service_tier_unlocked(cmd)
+
+    async def _handle_set_service_tier_unlocked(self, cmd):
         # Codex Fast is a thread setting in app-server 0.144.1. Never mutate the
         # user's global config.toml and never leak one session's choice to another.
         ctx = self._ctx_for(getattr(cmd, "sid", None))
@@ -14068,6 +14646,16 @@ class WrapperMachine:
             return error
 
     async def _handle_set_collaboration_mode(self, cmd):
+        ctx = self._ctx_for(getattr(cmd, "sid", None))
+        if ctx is not None and ctx.engine == "codex" and ctx.space == "code":
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "切换协作模式", sid=ctx.key)
+                return await self._handle_set_collaboration_mode_unlocked(cmd)
+        return await self._handle_set_collaboration_mode_unlocked(cmd)
+
+    async def _handle_set_collaboration_mode_unlocked(self, cmd):
         ctx = self._ctx_for(getattr(cmd, "sid", None))
         if ctx is None:
             return await self._missing_session_error(cmd, "切换协作模式")
@@ -14206,6 +14794,16 @@ class WrapperMachine:
         return error
 
     async def _handle_open_btw(self, cmd):
+        parent = self._ctx_for(getattr(cmd, "sid", None))
+        if parent is not None and parent.engine == "codex" and parent.space == "code":
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "打开 BTW", sid=parent.key)
+                return await self._handle_open_btw_unlocked(cmd)
+        return await self._handle_open_btw_unlocked(cmd)
+
+    async def _handle_open_btw_unlocked(self, cmd):
         if not getattr(cmd, "client_id", None):
             return await self._send_btw_error(
                 cmd, ERR_AUTH, "btw requires a bound client")
@@ -14315,6 +14913,16 @@ class WrapperMachine:
 
     async def _handle_set_perm(self, cmd):
         ctx = self._ctx_for(getattr(cmd, "sid", None))
+        if ctx is not None and ctx.engine == "codex" and ctx.space == "code":
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "切换权限模式", sid=ctx.key)
+                return await self._handle_set_perm_unlocked(cmd)
+        return await self._handle_set_perm_unlocked(cmd)
+
+    async def _handle_set_perm_unlocked(self, cmd):
+        ctx = self._ctx_for(getattr(cmd, "sid", None))
         if ctx is None:
             return await self._missing_session_error(cmd, "切换权限模式")
         control_error = await self._runtime_control_preflight(
@@ -14362,6 +14970,22 @@ class WrapperMachine:
             return error
 
     async def _handle_get_permission_profiles(self, cmd):
+        requested_cwd = getattr(cmd, "cwd", None)
+        ctx = (
+            None if requested_cwd is not None
+            else self._ctx_for(getattr(cmd, "sid", None))
+        )
+        if requested_cwd is not None or (
+            ctx is not None and ctx.engine == "codex" and ctx.space == "code"
+        ):
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "读取执行环境", sid=ctx.key if ctx else None)
+                return await self._handle_get_permission_profiles_unlocked(cmd)
+        return await self._handle_get_permission_profiles_unlocked(cmd)
+
+    async def _handle_get_permission_profiles_unlocked(self, cmd):
         client_id = getattr(cmd, "client_id", None)
         requested_cwd = getattr(cmd, "cwd", None)
         ctx = (
@@ -14439,6 +15063,16 @@ class WrapperMachine:
             return error
 
     async def _handle_set_permission_profile(self, cmd):
+        ctx = self._ctx_for(getattr(cmd, "sid", None))
+        if ctx is not None and ctx.engine == "codex" and ctx.space == "code":
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "切换执行环境", sid=ctx.key)
+                return await self._handle_set_permission_profile_unlocked(cmd)
+        return await self._handle_set_permission_profile_unlocked(cmd)
+
+    async def _handle_set_permission_profile_unlocked(self, cmd):
         ctx = self._ctx_for(getattr(cmd, "sid", None))
         if ctx is None:
             return await self._missing_session_error(
@@ -14637,8 +15271,15 @@ class WrapperMachine:
         """Resolve a reconnected turn's nullable effort without blocking it."""
         async def publish() -> None:
             try:
-                await self._publish_codex_model_effort(
-                    ctx, require_resident=True)
+                if ctx.space == "code":
+                    async with self._codex_control_surface_lock:
+                        if not self._codex_remote_enabled():
+                            return
+                        await self._publish_codex_model_effort(
+                            ctx, require_resident=True)
+                else:
+                    await self._publish_codex_model_effort(
+                        ctx, require_resident=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -14671,6 +15312,16 @@ class WrapperMachine:
             await self._emit(ctx, WebSearch(mode=web_search))
 
     async def _handle_set_web_search(self, cmd):
+        ctx = self._ctx_for(getattr(cmd, "sid", None))
+        if ctx is not None and ctx.engine == "codex" and ctx.space == "code":
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "切换网页搜索", sid=ctx.key)
+                return await self._handle_set_web_search_unlocked(cmd)
+        return await self._handle_set_web_search_unlocked(cmd)
+
+    async def _handle_set_web_search_unlocked(self, cmd):
         ctx = self._ctx_for(getattr(cmd, "sid", None))
         if ctx is None:
             return await self._missing_session_error(
@@ -18701,14 +19352,19 @@ class WrapperMachine:
                     error_type=type(exc).__name__,
                 )
 
-    async def _refresh_codex_session_catalog(self) -> list[dict]:
+    async def _refresh_codex_session_catalog(
+        self, *, local_only: bool = False,
+    ) -> list[dict]:
         """Share one cold app-server catalog read across concurrent clients."""
         epoch = self._codex_session_list_epoch
         task = self._codex_session_list_refresh_task
         if (task is None or task.done()
                 or self._codex_session_list_refresh_epoch != epoch):
-            task = asyncio.create_task(
-                self._read_codex_profile_catalog())
+            read = (
+                self._read_codex_profile_catalog(local_only=True)
+                if local_only else self._read_codex_profile_catalog()
+            )
+            task = asyncio.create_task(read)
             self._codex_session_list_refresh_task = task
             self._codex_session_list_refresh_epoch = epoch
         try:
@@ -18720,7 +19376,8 @@ class WrapperMachine:
         if epoch != self._codex_session_list_epoch:
             # A create/rename/archive committed while this snapshot was being
             # built. Never let the old rows replace the optimistic temp row.
-            return await self._refresh_codex_session_catalog()
+            return await self._refresh_codex_session_catalog(
+                local_only=local_only)
         cached = self._codex_session_list_cache
         failed_profile_ids = {profile_id for profile_id, _ in profile_errors}
         if failed_profile_ids and cached is not None:
@@ -19199,7 +19856,7 @@ class WrapperMachine:
         return rows
 
     async def _read_codex_profile_catalog(
-        self,
+        self, *, local_only: bool = False,
     ) -> tuple[list[dict], tuple[tuple[str, str], ...]]:
         """Read rows and per-profile errors as one generation-local snapshot."""
         if not self._codex_profile_migration_ok:
@@ -19221,12 +19878,22 @@ class WrapperMachine:
             profile_candidates = exact_candidates.get(profile.id, {})
             list_error: Optional[Exception] = None
             try:
-                rows = (
-                    await list_codex_sessions(per_state_limit)
-                    if home is None
-                    else await list_codex_sessions(
-                        per_state_limit, codex_home=home)
-                )
+                if local_only:
+                    rows = await asyncio.to_thread(
+                        list_codex_sessions_local,
+                        per_state_limit,
+                        **({} if home is None else {"codex_home": home}),
+                    )
+                    if rows is None:
+                        raise RuntimeError(
+                            "Codex local session catalog is unavailable")
+                else:
+                    rows = (
+                        await list_codex_sessions(per_state_limit)
+                        if home is None
+                        else await list_codex_sessions(
+                            per_state_limit, codex_home=home)
+                    )
             except Exception as exc:
                 rows = []
                 list_error = exc
@@ -19307,8 +19974,11 @@ class WrapperMachine:
                         "Codex exact SQLite catalog repair uncertain",
                         profile_id=profile.id,
                     )
-                    exact_rows = await self._codex_exact_catalog_rpc_rows(
-                        profile, missing_native_ids)
+                    if local_only:
+                        exact_rows = []
+                    else:
+                        exact_rows = await self._codex_exact_catalog_rpc_rows(
+                            profile, missing_native_ids)
                 for row in exact_rows:
                     native_sid = row.get("session_id")
                     if not isinstance(native_sid, str):
@@ -19478,7 +20148,15 @@ class WrapperMachine:
         return rows
 
     async def _list_codex_sessions(self, cmd) -> None:
+        # Serialize every app-server-backed catalog read with the global
+        # handoff. A Desktop transition waits for an already-started read;
+        # later refreshes use the read-only SQLite path below.
+        async with self._codex_control_surface_lock:
+            return await self._list_codex_sessions_unlocked(cmd)
+
+    async def _list_codex_sessions_unlocked(self, cmd) -> None:
         """Paint cached rows now, then reconcile a stale catalog in background."""
+        local_only = not self._codex_remote_enabled()
         cached = self._codex_session_list_cache
         cached_event = None
         if cached is not None:
@@ -19492,7 +20170,8 @@ class WrapperMachine:
             if time.monotonic() - cached[0] <= 1.0:
                 return cached_event
         try:
-            raw = await self._refresh_codex_session_catalog()
+            raw = await self._refresh_codex_session_catalog(
+                local_only=local_only)
         except Exception as e:
             if cached_event is not None:
                 log.warning("stale Codex session catalog refresh failed",
@@ -19710,6 +20389,15 @@ class WrapperMachine:
             return error
 
     async def _handle_switch_session(self, cmd) -> None:
+        if (
+            (getattr(cmd, "engine", None) or "claude") == "codex"
+            and getattr(cmd, "space", "code") == "code"
+        ):
+            async with self._codex_control_surface_lock:
+                return await self._handle_switch_session_unlocked(cmd)
+        return await self._handle_switch_session_unlocked(cmd)
+
+    async def _handle_switch_session_unlocked(self, cmd) -> None:
         # Focus change — NO disconnect. If the session is already resident, just
         # focus it (its turn keeps running in the background). If not resident,
         # spawn (resume) it. The previously-focused session is NOT interrupted.
@@ -19747,6 +20435,29 @@ class WrapperMachine:
             )
             await self.transport.send(error)
             return error
+        if (
+            engine == "codex"
+            and actual_space == "code"
+            and not self._codex_remote_enabled()
+        ):
+            try:
+                cwd = await asyncio.to_thread(self._codex_cwd_for_wire, sid)
+            except Exception:
+                cwd = None
+            if not isinstance(cwd, str) or not os.path.isdir(cwd):
+                cwd = self.cfg.cc_cwd if os.path.isdir(self.cfg.cc_cwd) else None
+            snapshot = Snapshot(
+                cc_session_id=sid,
+                state="idle",
+                tail_text="",
+                cwd=cwd,
+                generation=self.instance_id,
+                sid=sid,
+            )
+            focus = SessionFocus(session_id=sid, cwd=cwd, sid=sid)
+            await self.transport.send(snapshot)
+            await self.transport.send(focus)
+            return snapshot, focus
         ctx = self.sessions.get(sid)
         if ctx is None and engine != "codex":
             ctx = next((c for c in self.sessions.values()
@@ -20067,6 +20778,15 @@ class WrapperMachine:
         )
 
     async def _handle_new_session(self, cmd) -> None:
+        if (
+            getattr(cmd, "engine", "claude") == "codex"
+            and getattr(cmd, "space", "code") == "code"
+        ):
+            async with self._codex_control_surface_lock:
+                return await self._handle_new_session_unlocked(cmd)
+        return await self._handle_new_session_unlocked(cmd)
+
+    async def _handle_new_session_unlocked(self, cmd) -> None:
         attachment_error = validate_attachments(
             getattr(cmd, "images", None), getattr(cmd, "files", None))
         if attachment_error:
@@ -20274,6 +20994,10 @@ class WrapperMachine:
         return tuple(cached_responses)
 
     async def _handle_rename_session(self, cmd) -> None:
+        async with self._codex_control_surface_lock:
+            return await self._handle_rename_session_unlocked(cmd)
+
+    async def _handle_rename_session_unlocked(self, cmd) -> None:
         sid = self._resolve_session_alias(cmd.session_id) or cmd.session_id
         is_codex = await self._is_codex_session(sid)
         engine = "codex" if is_codex else "claude"
@@ -20306,6 +21030,13 @@ class WrapperMachine:
                 to=getattr(cmd, "client_id", None))
             await self._emit_to_sid(sid, error)
             return error
+        if (
+            is_codex
+            and work_record is None
+            and not self._codex_remote_enabled()
+        ):
+            return await self._codex_desktop_command_error(
+                cmd, "重命名会话", sid=sid)
         if is_codex:
             self._invalidate_codex_session_catalog()
             try:
@@ -20354,6 +21085,10 @@ class WrapperMachine:
             return error
 
     async def _handle_archive_session(self, cmd) -> None:
+        async with self._codex_control_surface_lock:
+            return await self._handle_archive_session_unlocked(cmd)
+
+    async def _handle_archive_session_unlocked(self, cmd) -> None:
         sid = self._resolve_session_alias(cmd.session_id) or cmd.session_id
         is_codex = await self._is_codex_session(sid)
         engine = "codex" if is_codex else "claude"
@@ -20386,6 +21121,13 @@ class WrapperMachine:
                 to=getattr(cmd, "client_id", None))
             await self._emit_to_sid(sid, error)
             return error
+        if (
+            is_codex
+            and work_record is None
+            and not self._codex_remote_enabled()
+        ):
+            return await self._codex_desktop_command_error(
+                cmd, "归档会话", sid=sid)
         if is_codex:
             self._invalidate_codex_session_catalog()
             method = "thread/archive" if cmd.archived else "thread/unarchive"
@@ -20433,6 +21175,10 @@ class WrapperMachine:
             return error
 
     async def _handle_pin_session(self, cmd) -> None:
+        async with self._codex_control_surface_lock:
+            return await self._handle_pin_session_unlocked(cmd)
+
+    async def _handle_pin_session_unlocked(self, cmd) -> None:
         sid = self._resolve_session_alias(cmd.session_id) or cmd.session_id
         is_codex = await self._is_codex_session(sid)
         engine = "codex" if is_codex else "claude"
@@ -20461,6 +21207,13 @@ class WrapperMachine:
                 to=getattr(cmd, "client_id", None))
             await self._emit_to_sid(sid, error)
             return error
+        if (
+            is_codex
+            and work_record is None
+            and not self._codex_remote_enabled()
+        ):
+            return await self._codex_desktop_command_error(
+                cmd, "置顶会话", sid=sid)
         if (work_record is None and self._ctx_by_sid(sid) is None
                 and not is_codex):
             info = await asyncio.to_thread(get_session_info, sid)
@@ -21439,6 +22192,18 @@ class WrapperMachine:
         return tuple(deleted_sids)
 
     async def _handle_delete_session(self, cmd):
+        if (
+            getattr(cmd, "engine", "claude") == "codex"
+            and getattr(cmd, "space", "code") == "code"
+        ):
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "删除会话")
+                return await self._handle_delete_session_unlocked(cmd)
+        return await self._handle_delete_session_unlocked(cmd)
+
+    async def _handle_delete_session_unlocked(self, cmd):
         """Delete one native session without confusing Code and Work roots."""
         if getattr(cmd, "space", "code") == "work":
             return await self._handle_delete_work_session(cmd)
@@ -22129,6 +22894,15 @@ class WrapperMachine:
         return tuple(responses) if len(responses) > 1 else result
 
     async def _handle_rollback_session(self, cmd):
+        if cmd.engine == "codex":
+            async with self._codex_control_surface_lock:
+                if not self._codex_remote_enabled():
+                    return await self._codex_desktop_command_error(
+                        cmd, "回滚会话")
+                return await self._handle_rollback_session_unlocked(cmd)
+        return await self._handle_rollback_session_unlocked(cmd)
+
+    async def _handle_rollback_session_unlocked(self, cmd):
         ctx = (
             await self._codex_code_context(cmd, "回滚")
             if cmd.engine == "codex"
@@ -22640,6 +23414,13 @@ class WrapperMachine:
         )
 
     async def _handle_compact_session(self, cmd):
+        async with self._codex_control_surface_lock:
+            if not self._codex_remote_enabled():
+                return await self._codex_desktop_command_error(
+                    cmd, "压缩上下文")
+            return await self._handle_compact_session_unlocked(cmd)
+
+    async def _handle_compact_session_unlocked(self, cmd):
         ctx = await self._codex_code_context(cmd, "压缩上下文")
         if isinstance(ctx, Error):
             return ctx
@@ -22670,6 +23451,13 @@ class WrapperMachine:
             return error
 
     async def _handle_start_review(self, cmd):
+        async with self._codex_control_surface_lock:
+            if not self._codex_remote_enabled():
+                return await self._codex_desktop_command_error(
+                    cmd, "启动 Review")
+            return await self._handle_start_review_unlocked(cmd)
+
+    async def _handle_start_review_unlocked(self, cmd):
         ctx = await self._codex_code_context(cmd, "启动 Review")
         if isinstance(ctx, Error):
             return ctx
@@ -23827,7 +24615,11 @@ class WrapperMachine:
                         # response so outer _process_command preserves the cache and
                         # emits only its harmless duplicate ACK, not a second event.
                         return cached
-                return await self._handle_fork_session_locked(cmd)
+                async with self._codex_control_surface_lock:
+                    if not self._codex_remote_enabled():
+                        return await self._codex_desktop_command_error(
+                            cmd, "派生会话")
+                    return await self._handle_fork_session_locked(cmd)
         finally:
             self._release_terminal_codex_fork_lock(request_id, lock)
 
@@ -24356,7 +25148,11 @@ class WrapperMachine:
                     seen, cached = self._command_seen(client_id, cmd_id)
                     if seen:
                         return cached
-                return await self._handle_fork_session_worktree_locked(cmd)
+                async with self._codex_control_surface_lock:
+                    if not self._codex_remote_enabled():
+                        return await self._codex_desktop_command_error(
+                            cmd, "派生工作树")
+                    return await self._handle_fork_session_worktree_locked(cmd)
         finally:
             self._release_terminal_codex_fork_lock(request_id, lock)
 
@@ -24704,6 +25500,13 @@ class WrapperMachine:
         return error
 
     async def _handle_migrate_session(self, cmd):
+        async with self._codex_control_surface_lock:
+            if not self._codex_remote_enabled():
+                return await self._codex_desktop_command_error(
+                    cmd, "迁移会话")
+            return await self._handle_migrate_session_unlocked(cmd)
+
+    async def _handle_migrate_session_unlocked(self, cmd):
         """Continue one idle Codex Code thread in another cwd."""
         sid = self._resolve_session_alias(cmd.session_id) or cmd.session_id
         requested = os.path.expanduser(cmd.cwd.strip())
@@ -25130,6 +25933,46 @@ class WrapperMachine:
                      space: str = "code",
                      work_id: Optional[str] = None,
                      raise_on_failure: bool = False) -> Optional[SessionContext]:
+        spawn_kwargs = {
+            "resume_id": resume_id,
+            "cwd": cwd,
+            "bootstrap": bootstrap,
+            "engine": engine,
+            "codex_profile_id": codex_profile_id,
+            "model": model,
+            "effort": effort,
+            "collaboration_mode": collaboration_mode,
+            "permission_mode": permission_mode,
+            "permission_profile": permission_profile,
+            "web_search": web_search,
+            "service_tier": service_tier,
+            "space": space,
+            "work_id": work_id,
+            "raise_on_failure": raise_on_failure,
+        }
+        if engine == "codex" and space == "code":
+            # Model/catalog probing, daemon setup and connect are one admission
+            # unit. A handoff either waits for the context to become visible to
+            # its busy/release preflight, or disables admission before any of
+            # those app-server paths can start.
+            async with self._codex_control_surface_lock:
+                return await self._spawn_unlocked(**spawn_kwargs)
+        return await self._spawn_unlocked(**spawn_kwargs)
+
+    async def _spawn_unlocked(
+        self, resume_id: Optional[str], cwd: Optional[str] = None,
+        bootstrap: bool = False, engine: str = "claude",
+        codex_profile_id: Optional[str] = None,
+        model: Optional[str] = None, effort: Optional[str] = None,
+        collaboration_mode: Optional[str] = None,
+        permission_mode: Optional[str] = None,
+        permission_profile: Optional[str] = None,
+        web_search: Optional[str] = None,
+        service_tier: Optional[str] = None,
+        space: str = "code",
+        work_id: Optional[str] = None,
+        raise_on_failure: bool = False,
+    ) -> Optional[SessionContext]:
         """Create a SessionContext, connect its SDK subprocess, load history.
         Returns the ctx (added to the pool under its real or temp key) or None
         on legacy-route failure (an Error has been emitted). NewSession uses
@@ -25172,6 +26015,15 @@ class WrapperMachine:
                 await self._emit_to_sid(sid, error)
             else:
                 await self._emit_focused(error)
+
+        if engine == "codex" and space == "code" and not self._codex_remote_enabled():
+            await reject(
+                ERR_BUSY,
+                "Codex Code 当前由 Desktop 接管；请先在顶部切回网页控制。",
+                route="sid",
+                sid=wire_resume_id,
+            )
+            return None
 
         if (
             engine == "codex"

@@ -155,6 +155,43 @@ def test_daemon_manager_starts_enables_versions_and_reconnects(monkeypatch):
     asyncio.run(run())
 
 
+def test_daemon_manager_stops_with_official_lifecycle_and_invalidates():
+    async def run():
+        manager = CodexDaemonManager("auto")
+        calls: list[tuple[str, ...]] = []
+
+        async def command(_bin, _env, *args):
+            calls.append(args)
+            return _result(0, {"status": "stopped"})
+
+        manager._run = command  # type: ignore[method-assign]
+        manager._ready_identity = ("ready",)
+        manager._ready = daemon_module.CodexDaemonInfo(
+            socket_path="/tmp/codex.sock",
+            verified_remote_control=True,
+        )
+
+        assert await manager.stop("/bin/codex", {}) is True
+        assert calls == [("app-server", "daemon", "stop")]
+        assert manager.info is None
+
+    asyncio.run(run())
+
+
+def test_daemon_manager_stop_failure_is_not_treated_as_absent():
+    async def run():
+        manager = CodexDaemonManager("auto")
+
+        async def command(_bin, _env, *_args):
+            return _result(1, {})
+
+        manager._run = command  # type: ignore[method-assign]
+        assert await manager.stop("/bin/codex", {}) is False
+        assert manager.info is None
+
+    asyncio.run(run())
+
+
 def test_stale_darwin_updater_is_recovered_before_generic_restart(monkeypatch):
     async def run():
         monkeypatch.setattr(
