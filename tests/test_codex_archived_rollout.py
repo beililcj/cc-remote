@@ -177,15 +177,25 @@ def test_local_catalog_lists_active_and_archived_without_rpc(tmp_path):
                 preview TEXT,
                 updated_at INTEGER,
                 archived INTEGER,
-                model_provider TEXT
+                model_provider TEXT,
+                source TEXT
             )"""
         )
         db.executemany(
-            "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                ("active", "/repo/a", "Active", "hello", 20, 0, "openai"),
-                ("archived", "/repo/b", None, "old", 10, 1, "openai"),
-                ("foreign", "/repo/x", "Secret", "no", 30, 0, "other"),
+                (
+                    "active", "/repo/a", "Active", "hello", 20, 0,
+                    "openai", "vscode",
+                ),
+                (
+                    "archived", "/repo/b", None, "old", 10, 1,
+                    "openai", "cli",
+                ),
+                (
+                    "foreign", "/repo/x", "Secret", "no", 30, 0,
+                    "other", "vscode",
+                ),
             ],
         )
 
@@ -206,14 +216,15 @@ def test_local_catalog_orders_by_newest_available_timestamp(tmp_path):
                 id TEXT PRIMARY KEY,
                 recency_at INTEGER,
                 updated_at INTEGER,
-                archived INTEGER
+                archived INTEGER,
+                source TEXT
             )"""
         )
         db.executemany(
-            "INSERT INTO threads VALUES (?, ?, ?, ?)",
+            "INSERT INTO threads VALUES (?, ?, ?, ?, ?)",
             [
-                ("newest-update", 1, 100, 0),
-                ("newest-recency", 50, 50, 0),
+                ("newest-update", 1, 100, 0, "vscode"),
+                ("newest-recency", 50, 50, 0, "cli"),
             ],
         )
 
@@ -223,3 +234,51 @@ def test_local_catalog_orders_by_newest_available_timestamp(tmp_path):
     assert [row["session_id"] for row in rows] == [
         "newest-update", "newest-recency",
     ]
+
+
+def test_local_catalog_filters_noninteractive_threads_before_limit(tmp_path):
+    home = tmp_path / ".codex"
+    home.mkdir()
+    with sqlite3.connect(home / "state_5.sqlite") as db:
+        db.execute(
+            """CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                cwd TEXT,
+                preview TEXT,
+                updated_at INTEGER,
+                archived INTEGER,
+                source TEXT
+            )"""
+        )
+        db.executemany(
+            "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    f"guardian-{index}", "/repo/internal", "hidden",
+                    100 + index, 0, '{"subagent":{"other":"guardian"}}',
+                )
+                for index in range(5)
+            ] + [
+                ("interactive", "/repo/user", "visible", 1, 0, "vscode"),
+                ("exec", "/repo/exec", "hidden", 200, 0, "exec"),
+            ],
+        )
+
+    rows = codex_sessions.list_codex_sessions_local(1, codex_home=home)
+
+    assert rows is not None
+    assert [row["session_id"] for row in rows] == ["interactive"]
+    assert {row["cwd"] for row in rows} == {"/repo/user"}
+
+
+def test_local_catalog_fails_closed_without_source_column(tmp_path):
+    home = tmp_path / ".codex"
+    home.mkdir()
+    with sqlite3.connect(home / "state_5.sqlite") as db:
+        db.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER)"
+        )
+        db.execute("INSERT INTO threads VALUES (?, ?)", ("unknown", 0))
+
+    assert codex_sessions.list_codex_sessions_local(
+        10, codex_home=home) is None

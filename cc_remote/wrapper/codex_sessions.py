@@ -42,6 +42,7 @@ MAX_META_RECORD_BYTES = 1024 * 1024
 _LIST_PAGE_SIZE = 100
 _LIST_MAX_PER_ARCHIVE_STATE = 200
 _LIST_MAX_PAGES = 20
+_INTERACTIVE_CATALOG_SOURCES = ("cli", "vscode")
 _THREAD_STATUSES = frozenset({"notLoaded", "idle", "systemError", "active"})
 _STATE_DB = re.compile(r"^state_(\d+)\.sqlite$")
 CODEX_EXACT_CATALOG_MAX_IDS = 512
@@ -419,8 +420,10 @@ def list_codex_sessions_local(
 
     Desktop ownership must not be broken by cc-remote's automatic sidebar
     refresh. The state DB already contains the required presentation metadata,
-    so this path opens it strictly read-only. ``None`` preserves uncertainty
-    when the local schema cannot prove an account-scoped result.
+    so this path opens it strictly read-only. Match app-server ``thread/list``
+    defaults by including only interactive CLI and VS Code threads. ``None``
+    preserves uncertainty when the local schema cannot prove an account-scoped
+    and interactive-only result.
     """
     per_state_limit = max(1, min(limit, _LIST_MAX_PER_ARCHIVE_STATE))
     db_path = _state_db_path(codex_home)
@@ -437,6 +440,8 @@ def list_codex_sessions_local(
                 if isinstance(row["name"], str)
             }
             if "id" not in schema:
+                return None
+            if "source" not in schema:
                 return None
             if provider and "model_provider" not in schema:
                 return None
@@ -476,8 +481,12 @@ def list_codex_sessions_local(
             records: list[sqlite3.Row] = []
             archive_states = (False, True) if "archived" in schema else (False,)
             for archived in archive_states:
-                predicates: list[str] = []
-                parameters: list[Any] = []
+                source_placeholders = ",".join(
+                    "?" for _ in _INTERACTIVE_CATALOG_SOURCES)
+                predicates: list[str] = [
+                    f'"source" IN ({source_placeholders})'
+                ]
+                parameters: list[Any] = list(_INTERACTIVE_CATALOG_SOURCES)
                 if "archived" in schema:
                     predicates.append('COALESCE("archived", 0) = ?')
                     parameters.append(1 if archived else 0)
